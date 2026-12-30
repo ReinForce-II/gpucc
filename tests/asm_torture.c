@@ -38,6 +38,17 @@ int test_basic_and_modifiers(void) {
     if (lo8 != 0x88 || lo32 != 0x55667788u) return 3;
     return 0;
 }
+// 64-bit add/sub cannot encode positive 2^31 as a signed immediate.
+static int test_alu_immediates(void) {
+    unsigned long v = 7;
+    asm volatile("addq %1,%0" : "+m"(v) : "ir"(0x80000000UL) : "cc");
+    if (v != 0x80000007UL) return 1;
+    asm volatile("subq %1,%0" : "+m"(v) : "er"(-2147483649L) : "cc");
+    if (v != 0x100000008UL) return 2;
+    asm volatile("addq %1,%0" : "+r"(v) : "ir"(-2147483648L) : "cc");
+    return v == 0x80000008UL ? 0 : 3;
+}
+
 
 // 3. Fixed regs (rdtsc =a/=d, cpuid =a/=b/=c/=d preserving RBX!)
 int test_fixed_regs_and_clobbers(void) {
@@ -161,6 +172,7 @@ int main(void) {
     if ((e = (file_scope_add42(100) != 142))) { printf("FAIL file_scope: %d\n", e); return 1; }
     if ((e = test_basic_and_modifiers()))     { printf("FAIL basic: %d\n", e); return 1; }
     if ((e = test_fixed_regs_and_clobbers())) { printf("FAIL fixed: %d\n", e); return 1; }
+    if ((e = test_alu_immediates()))          { printf("FAIL immediates: %d\n", e); return 1; }
     if ((e = test_memory_and_atomics()))      { printf("FAIL mem: %d\n", e); return 1; }
     if ((e = test_flag_outputs()))            { printf("FAIL flags: %d\n", e); return 1; }
     if ((e = test_asm_goto_and_sections(0)))  { printf("FAIL goto0: %d\n", e); return 1; }

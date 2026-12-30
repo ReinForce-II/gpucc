@@ -6,7 +6,7 @@
 extern void __compiletime_assert_999(void); // MUST NEVER BE REFERENCED!
 
 // 1. Custom sections (code + data + const rodata)
-__attribute__((section(".init.text")))
+int init_fn(int x) __attribute__((section(".init.text")));
 int init_fn(int x) { return x * 3 + 1; }
 
 __attribute__((section(".init.data")))
@@ -99,8 +99,52 @@ int test_kernel_builtins(int runtime_x) {
     return fails;
 }
 
+// Consecutive trace-style macro calls: the gap between #endif and #if
+// closes one argument list and opens another.
+#define EVENT_ASSIGN(...) __VA_ARGS__
+#define DEFINE_EVENT(name, body) \
+    static int name(int x) { \
+        struct Pair rec = { x, 0 }; \
+        struct Pair *entry = &rec; \
+        body \
+        return entry->b; \
+    }
+
+DEFINE_EVENT(first_event, EVENT_ASSIGN(
+#if 1
+    entry->b = entry->a + 2;
+#endif
+))
+DEFINE_EVENT(second_event, EVENT_ASSIGN(
+#if 0
+    entry->b = -1;
+#else
+    entry->b = entry->a * 3;
+#endif
+    entry->b += 4;
+))
+#undef DEFINE_EVENT
+#undef EVENT_ASSIGN
+
+extern int bounded[5];
+int bounded[] = { [3]=7 };
+struct flexible { long n, v[]; } flex = { .n=2, .v={1,3} };
+static const unsigned text_len = ("foobar") ? sizeof("foobar")-1 : 0;
+
 int main(void) {
     int fails = 0;
+    unsigned char small=255;
+    __typeof__((small)+(256)) promoted=small+1;
+    __typeof__((small)+(1UL)) wide=1UL<<36;
+    if (sizeof promoted!=sizeof(int) || promoted!=256 || sizeof wide!=8 || wide!=(1UL<<36)) fails++;
+    if (sizeof bounded != 20 || bounded[3] != 7 || bounded[4]) fails++;
+    if (sizeof flex != 8 || flex.v[1] != 3 || text_len != 6) fails++;
+    int digit='9';
+    if (!__builtin_isdigit(digit++) || digit!=':' || __builtin_isdigit(-1) || __builtin_isdigit(digit)) fails++;
+    int left=0, right=4;
+    if (!left++ && left==0) fails++;
+    if (!(right-- && right==3) || right!=3 || left!=1) fails++;
+    if (!__builtin_strcmp(">=", "<") || __builtin_strcmp("abc\0x", "abc")) fails++;
     if (init_fn(10) != 31) fails++;
     if (init_var != 42) fails++;
     if (__used_initcall(7) != 22) fails++;
@@ -112,6 +156,7 @@ int main(void) {
     char ch = (char)200;
     if ((int)ch != 200) fails++;
     fails += test_kernel_builtins(12);
+    if (first_event(5) != 7 || second_event(5) != 19) fails++;
 
     if (fails == 0) {
         printf("KERNEL FEATURES TEST: ALL PASSED\n");

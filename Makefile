@@ -52,7 +52,20 @@ test: all
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
 	@echo "==> All test suites passed!"
 
+test-o2: all
+	./build/gpucc --arch=D -O2 tests/c99_torture.c -lm -o build/test_c99_torture_o2 && ./build/test_c99_torture_o2
+	./build/gpucc --arch=D -O2 -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features_o2 && ./build/test_kernel_features_o2
+	./build/gpucc --arch=D -O2 tests/asm_torture.c -o build/test_asm_torture_o2 && ./build/test_asm_torture_o2
+	./build/gpucc --arch=D -O2 tests/opt_o2.c -o build/test_opt_o2 && ./build/test_opt_o2
+	./build/gpucc --arch=D -O2 tests/opt_packed.c -o build/test_opt_packed && ./build/test_opt_packed
+	./build/gpucc --arch=D -O2 tests/opt_simd.c -o build/test_opt_simd && ./build/test_opt_simd
+	./build/gpucc --arch=D --kbuild -O2 -mcmodel=kernel -mno-sse -c tests/kernel_inline.c -o build/test_kernel_inline.o
+	$(CC) -no-pie build/test_kernel_inline.o -o build/test_kernel_inline && ./build/test_kernel_inline
+	./build/gpucc --arch=D --kbuild -O2 -mcmodel=kernel -mno-sse -DNEGATIVE=1 -c tests/kernel_inline.c -o build/test_kernel_bad.o
+	nm -u build/test_kernel_bad.o | grep -w invalid_mask
+	python3 -B tests/kbuild_parallel.py
+
 clean:
 	rm -f build/*.o build/gpucc build/gpucc-client build/test_*
 
-.PHONY: all test clean
+.PHONY: all test test-o2 clean
