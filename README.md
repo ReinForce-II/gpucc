@@ -17,94 +17,96 @@
   <a href="docs/daemon.md">Daemon Mode</a>
 </p>
 
----
-
-**`gpucc`** uses CUDA to compile C to x86-64. Its native pipeline preprocesses, tokenizes and parses C on the GPU, then optimizes the IR, allocates registers and emits ELF64 objects. The host handles files, assembly that needs host support, and linking. The [Linux Kbuild adapter](docs/linux-kernel.md) uses GCC preprocessing and GNU `as` around the GPU compiler.
-
-### What It Compiles
-
-- **Applications and libraries:** SQLite, the C sources of FFmpeg, zlib, Lua, zstd and mbedTLS. See [benchmarks](docs/benchmarks.md) for workloads and verification methods.
-- **Linux:** build a kernel image and modules through Kbuild, or run the [older QEMU boot demo](demo/README.md).
+**gpucc compiles C on the GPU and produces x86-64 code for the CPU.** It targets C99 with selected GNU extensions. The default backend, Arch D, builds an intermediate representation (IR) and optimizes it on the GPU. The native path can emit ELF64 objects directly. The [Linux adapter](docs/linux-kernel.md) instead accepts GCC-preprocessed input and uses GNU `as` to assemble each translation unit.
 
 > [!WARNING]
-> This is a research compiler, not a production replacement for GCC or Clang. Language coverage and diagnostics are incomplete.
-
----
+> gpucc is experimental. Check compiler diagnostics and run the resulting program against a reference before relying on its output. Some unsupported compiler flags are ignored.
 
 ## Quickstart
 
-**Requirements:** x86-64 Linux, an NVIDIA GPU, the CUDA Toolkit (`nvcc`), Make, GCC and GNU binutils. The parallel Kbuild tests also need Python 3.
+Use x86-64 Linux with an NVIDIA GPU, the CUDA Toolkit (`nvcc`), Make, GCC and GNU binutils. Run these examples from the repository root. They use sources already in the repository.
 
-```bash
-# Build the compiler and client. The Makefile detects the GPU architecture.
+```sh
 make -j"$(nproc)"
+./build/gpucc tests/c99_torture.c -lm -o build/c99
+./build/c99
 
-# Compile an existing C program with the default backend.
-./build/gpucc hello.c -o hello
-
-# Optimize for runtime speed on Arch D.
-./build/gpucc --arch=D -O2 hello.c -o hello-opt
-
-# Compile multiple translation units with per-stage profiling.
-mkdir -p build/objs
-./build/gpucc --profile --outdir build/objs -Iinclude src/*.c
+./build/gpucc --arch=D -O2 --profile tests/opt_simd.c -o build/opt-simd
+./build/opt-simd
 ```
 
-Arch D is the default. `-O2` enables IR inlining, register allocation based on liveness, and SSE2 vectorization of eligible loops. It can increase compilation time and GPU memory use. `-O0` and `-O1` both select the default, compile-speed-oriented path. The last of these three options wins. Other backends reject `-O2`.
+The Makefile detects the GPU architecture when building the compiler. That is separate from `gpucc -O2`, which changes the **generated x86-64 code**. The driver invokes the host `cc` to link executables.
 
-For repeated builds, see [Daemon Mode](docs/daemon.md).
+### Choose an optimization level
 
-### Regression Tests
+| Option | Behavior |
+|---|---|
+| No optimization flag, `-O0` or `-O1` | Favor compilation speed. Arch D still applies local simplifications and loop-weighted register allocation. |
+| `-O2` | Favor runtime speed. Arch D can inline small functions, analyze control flow and register liveness, combine memory operations and vectorize eligible loops with SSE2. This may use more compilation time and GPU memory. |
 
-- `make test` runs the default C99, kernel language feature and inline assembly suites.
-- `make test-o2` reruns those suites with Arch D `-O2` and checks optimizer edge cases, packed operations, SIMD, kernel inlining and parallel Kbuild requests. The Kbuild tests use temporary inputs and a private daemon; they do not need a Linux source tree.
+The last of these flags wins. `-O2` requires Arch D, which is selected by default. These levels do not promise GCC-equivalent optimization. The [architecture guide](docs/architecture.md) explains which code is eligible and when the optimizer leaves it alone.
 
----
+### Objects, archives and repeated builds
 
-## How It Works
+Use `-c -o` for a single object and `--outdir` for a directory of objects. Duplicate source basenames get an input-index prefix in the output directory.
 
-```mermaid
-flowchart LR
-    VFS["Host VFS<br/>(1x H2D copy)"] --> PP["GPU Preprocessor<br/>+ Multi-PCH"]
-    PP --> LEX["9-State DFA<br/>Monoid Lexer"]
-    LEX --> IDX["Radix-Sort<br/>Brace Indexer"]
-    IDX --> DECL["GPU Decl Pass<br/>+ Dead-Code BFS"]
-    DECL --> CG["GPU Parse → IR<br/>→ RegAlloc → x86-64"]
-    CG --> ELF["Parallel GPU<br/>ELF64 Emitter"]
+```sh
+./build/gpucc -O2 -c tests/opt_packed.c -o build/packed.o
+./build/gpucc -O2 --outdir build/objects tests/opt_packed.c tests/opt_simd.c
 ```
 
-- **9-State DFA Monoid Lexing**: C lexical states are packed into a 64-bit finite transformation monoid and resolved across raw source bytes via parallel prefix scan, followed by shared-memory coalesced tokenization.
-- **Parallel Structural Indexing**: Brace nesting depth is computed via prefix sum and matched with a radix sort, giving every thread $O(1)$ `{` ↔ `}` jumps to skip function bodies during declaration analysis.
-- **Automatic Multi-PCH in VRAM**: Common header closures (like Linux kernel headers) are preprocessed and declaration-parsed once and cloned across translation units on GPU.
-- **Function parallelism**: GPU workers process independent functions. The default path can split large switch statements across workers. With `-O2`, each function owns its IR while a warp cooperates on optimization and register allocation.
+For a project, put one source path per line in `sources.txt`. Paths are relative to the invocation directory, not the list file. Pass flags separately. For example, with a list of library sources:
 
-For the full pipeline breakdown and the four explored GPU architectures (`--arch=A|B|C|D`), see [docs/architecture.md](docs/architecture.md).
+```sh
+./build/gpucc -O2 -Iinclude --batch-size 32 --emit-archive build/libproject.a @sources.txt
+```
 
----
+- `--batch-size` limits translation units (TUs) per GPU wave **within one invocation**. Reduce it if a large input set exhausts memory.
+- `--profile` reports compiler stages. It does not measure the linked program or the entire build. See [interpreting measurements](docs/benchmarks.md).
+- [Daemon mode](docs/daemon.md) reuses the CUDA context and eligible input state across invocations. It accepts the same optimization flags.
+
+## Regression tests
+
+| Target | Coverage |
+|---|---|
+| `make test` | C99, kernel language extensions and GNU inline assembly on the default path. |
+| `make test-o2` | Those suites under `-O2`, plus [IR and call boundaries](tests/opt_o2.c), [packed operations](tests/opt_packed.c), [SIMD and overlap](tests/opt_simd.c), [kernel inlining](tests/kernel_inline.c) and [parallel Kbuild requests](tests/kbuild_parallel.py). |
+
+The parallel test needs Python 3. It uses temporary inputs and a private daemon, not a kernel tree. The kernel inlining test also checks that an invalid argument leaves a diagnostic symbol unresolved. Neither suite boots a kernel.
 
 ## Building Linux
 
-The [Kbuild adapter](scripts/gpucc-kbuild.py) groups compatible C compilations for the GPU. Each Make job gets its own diagnostics, dependency file and object. See the [Linux build guide](docs/linux-kernel.md) for setup, toolchain boundaries and limitations.
+The [Kbuild guide](docs/linux-kernel.md) covers fresh and incremental builds with [`scripts/gpucc-kbuild.py`](scripts/gpucc-kbuild.py). Compatible Make jobs share GPU work, but each job assembles and publishes its own object. The adapter does not retry failed kernel C compilations with GCC.
 
-**Fastest measured full build** (single run, fresh output directory):
+**Fastest measured complete build: 56.58 s** for Linux 6.18.71 x86-64 `defconfig`, including the boot image and modules. This is a single [end-to-end measurement](docs/benchmarks.md#linux-full-build), not a boot result. The [QEMU demonstration](demo/README.md) uses Linux 6.12.6 and a different build procedure.
 
-| Kernel | Configuration | Targets | Make jobs | GPU-compiled C objects | Modules | Wall time |
-|---|---|---|---:|---:|---:|---:|
-| Linux 6.18.71 | x86-64 defconfig | `bzImage modules` | 64 | 2,890 | 9 | **56.58 s** |
+## How it works
 
-Timing excludes configuration and includes linking and image compression. This is a build result, not a boot test. The [QEMU demo](demo/README.md) booted a different kernel, Linux 6.12.6.
+```mermaid
+flowchart LR
+    C["C sources and headers"] --> PP["GPU preprocessor"]
+    K["Kbuild C job"] --> CPP["GCC preprocessor"]
+    PP --> FE["GPU lexer, index and declarations"]
+    CPP --> FE
+    FE --> D["Arch D: parse, optimize and allocate registers"]
+    D --> ELF["Native: GPU x86-64 and ELF"]
+    D --> GAS["Kbuild: assembly per TU"]
+    ELF --> OBJ["Object files"]
+    GAS --> AS["GNU as"] --> OBJ
+```
 
----
+The diagram shows the usual paths. Native functions with complex inline assembly may also need host assembly and an object merge. The native compiler has been used with SQLite, FFmpeg C sources, zlib, Lua, zstd and mbedTLS. Those workloads exercise different paths from a complete Kbuild run.
 
-## Current Limitations
+## Documentation
 
-- **Optimization levels:** gpucc levels are not equivalent to GCC levels. `-O2` is available only on Arch D.
-- **Diagnostics:** some invalid programs lack precise source locations or recovery.
-- **Assembly and linking:** the native path can use host assembly for complex inline assembly. Kbuild uses GNU `as` for the entire translation unit. Linking runs on the host.
-- **CUDA only:** the compiler requires an NVIDIA GPU.
+- [Architecture](docs/architecture.md) — native and preprocessed input, Arch D passes, output paths and source map.
+- [Daemon mode](docs/daemon.md) — client lifecycle, cache validity, batching and troubleshooting.
+- [Building Linux](docs/linux-kernel.md) — toolchain responsibilities, diagnostics, incremental builds and the earlier boot demo.
+- [Benchmarks](docs/benchmarks.md) — measurement boundaries, batch statistics and generated-code comparisons.
 
----
+## Current limitations
 
+Language support and diagnostics are incomplete. Arch A, B and C are experimental backends, not substitutes for Arch D in Kbuild. CUDA is required, and assembling some code and linking executables still require host tools. Read the [Kbuild compatibility notes](docs/linux-kernel.md#toolchain-boundaries) before using kernel compile-time checks as evidence of correctness.
 ## Roadmap
 
 - [ ] **Full C99 compliance**. Close remaining edge cases in preprocessor, types, and ABI lowering
@@ -118,13 +120,6 @@ Timing excludes configuration and includes linking and image compression. This i
 - [ ] **C++ support**. Exploratory frontend/IR work for a practical C++ subset
 
 ---
-
-## Documentation
-
-- [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
-- [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
-- [docs/linux-kernel.md](docs/linux-kernel.md) — Parallel Kbuild for Linux 6.18.71 and the Linux 6.12.6 QEMU demo
-- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
 
 ## License
 

@@ -1,10 +1,16 @@
 # Building Linux with gpucc
 
-## Linux 6.18.71, x86-64 defconfig
+Use [`scripts/gpucc-kbuild.py`](../scripts/gpucc-kbuild.py) as Kbuild's `CC` for **Linux 6.18.71, x86-64 defconfig**. This path builds a boot image and modules. A separate [Linux 6.12.6 demonstration](#earlier-qemu-demonstration) tested booting a different configuration.
 
-Use an unmodified Linux source tree and a fresh output directory for each compiler and preprocessing mode. Install the usual x86-64 kernel build prerequisites in addition to the [gpucc requirements](../README.md#quickstart). The adapter also needs Python 3, GCC and GNU binutils.
+## Fresh build
 
-Run from the gpucc repository. Set `LINUX` to the absolute path of the kernel source tree and `OUT` to a short, absolute output path. Kbuild uses a Unix socket inside `OUT`. Set `JOBS` to a positive integer to override the default parallelism.
+Start at the gpucc repository root. In addition to the [compiler prerequisites](../README.md#quickstart), install Python 3 and the normal build prerequisites for your kernel configuration. GNU `as` and GCC must be available to the adapter. Use an unmodified kernel tree and a distinct, empty output directory for each compiler and preprocessing mode.
+
+| Variable | Set before running the example |
+|---|---|
+| `LINUX` | Absolute path to the kernel sources. |
+| `OUT` | Short, absolute output path for this build only. The daemon socket must fit in a Unix socket address. |
+| `JOBS` | Optional positive Make job count. The example defaults to the number of available processors. This is not the number of TUs per GPU batch. |
 
 ```sh
 (
@@ -22,76 +28,55 @@ Run from the gpucc repository. Set `LINUX` to the absolute path of the kernel so
 )
 ```
 
-For an incremental build, reuse `OUT` and the same `CC` and skip `defconfig`. The client starts the daemon on demand. The exit trap stops only the daemon for this output directory. Stop it before replacing the compiler.
+The client starts the daemon on demand. The subshell stops it on exit. The build products are `vmlinux`, `arch/x86/boot/bzImage` and the modules identified by `modules.order` under `OUT`. The [measurement guide](benchmarks.md#linux-full-build) explains what was timed.
 
-The [full build result](../README.md#building-linux) measures the last Make invocation only. It includes daemon startup, preprocessing, compilation, assembly, linking and image packaging. It excludes building gpucc, generating the configuration and stopping the daemon. The reported time is the shortest complete run, not a sum of the fastest individual stages.
+### Incremental builds
 
-### Parallel builds and diagnostics
+Reuse the same output directory, adapter and preprocessing settings. Repeat the build block **without the `defconfig` step** to keep the existing configuration. The Make dependency files include the adapter and compiler binaries. Stop an existing daemon before replacing those binaries. Do not reuse a single socket for two independent output trees.
 
-Set `GPUCC_KBUILD_AUDIT` to a private file to record each object, source, toolchain role and exit status. Audit records and dependency files may contain local paths; do not publish them as benchmark data.
+The adapter preprocesses each kernel C input in a private directory. It publishes the dependency file and object only after successful compilation and assembly. A failed compile returns a failure to Make rather than silently using a GCC-generated object. The [parallel regression test](../tests/kbuild_parallel.py) checks colliding basenames, different flags, repeated declarations and failed jobs without requiring a kernel checkout.
 
-The default adapter batches compatible preprocessed C jobs when make runs in
-parallel. Each job still waits for its own assembler and publishes its object
-only on success. A single incremental request does not wait to fill a batch.
-Set `GPUCC_KBUILD_STATS` to a CSV path **before starting the daemon** for
-one row per batch: TU count, input bytes, then queue wait, input read, lex
-and index, declarations, IR generation, optimization, packing and transfer,
-and total service time in milliseconds. The total excludes GCC preprocessing,
-queue wait, assembly and the final write. Native CPP and `GPUCC_KEEP_ASM` use
-the ordinary single-job path.
+## Toolchain boundaries
 
-### Toolchain boundaries
+| Work | Tool |
+|---|---|
+| Kernel and module C, including generated C | GCC preprocessing and dependency generation; Arch D parsing, optimization and code generation; GNU `as` for the complete assembly unit. |
+| Toolchain probes, offset generation, host programs and handwritten assembly | Conventional host or GCC toolchain. The GCC version in Kbuild's compiler banner reflects its probes, not the origin of every object. |
+| Boot and decompressor code, EFI stub, real-mode image, purgatory and dedicated vDSO builds | GCC toolchain. Kernel-side glue for these images can still be a gpucc input. |
+| Object checks, linking, symbol tables, modules and image compression | Standard Kbuild tools. |
 
-- Kernel and module C (including generated C): GCC preprocessing and dependency
-  files, Arch D code generation on the GPU, GNU as for the complete assembly
-  unit. A failed gpucc compile fails the target. There is no GCC C fallback.
-- GCC handles configuration probes, host tools, hand-written assembly and
-  dedicated boot, decompressor, EFI stub, real-mode, purgatory and vDSO images.
-  Kbuild's compiler identity reflects the GCC probe toolchain. Use the audit,
-  not that version banner, to establish object provenance.
-- The adapter uses the kernel's documented `-U__OPTIMIZE__` preprocessing path
-  for compilers without GCC's compile-time assertion elimination. This disables
-  the kernel's conditional `__compiletime_assert` checks, not gpucc `-O2`.
-  The optional native preprocessor is not the validated path.
-- For faster preprocessing the adapter omits GCC's macro expansion backtraces
-  on kernel and module C by default. Errors still fail the target. Pass
-  `KCFLAGS=-ftrack-macro-expansion=2` to make for detailed macro diagnostics.
-- Build outputs are `$OUT/vmlinux`, `$OUT/arch/x86/boot/bzImage` and the modules
-  listed in `$OUT/modules.order`. A successful build does not establish boot
-  compatibility. The QEMU result below is for a different kernel.
+The adapter supplies `--arch=D --kbuild -c` and passes through the target's optimization and ABI options. It does not force every TU to `-O2`. The backend handles kernel-specific options such as return and indirect-branch thunks, branch protection, patchable entries and stack protection. Assembly for a TU stays together so section directives, local labels and relocations can refer to one another.
 
-## Booting Linux 6.12.6 Compiled on GPU
+**Compile-time assertion caveat:** the default preprocessor uses `-U__OPTIMIZE__` to select the kernel path for compilers without GCC's compile-time assertion elimination. This disables conditional `__compiletime_assert` checks. It does **not** turn off gpucc's `-O2` code generation. A successful build is not evidence that those checks ran or that the kernel boots.
 
-`gpucc` compiles **100% of the C translation units** in both a minimal uniprocessor (695 C files) and an expanded SMP (1,648 C files, 1.46M LOC) Linux 6.12.6 `x86_64` kernel, links `vmlinux`, and boots cleanly in QEMU.
+## Parallel builds and diagnostics
 
----
+These controls are optional. Set them before the build, using absolute paths for output files because Kbuild changes working directories. Give each measured run fresh log files. Keep audit records, dependency files and retained assembly private.
 
-## Kernel Features Implemented on GPU
+| Setting | Effect |
+|---|---|
+| `GPUCC_KBUILD_SOCK` | Explicit socket for the adapter. The example sets it inside the subshell. Use this same socket for manual shutdown. |
+| `GPUCC_KBUILD_CPP=gcc` | Default. Produces preprocessed input and enables [compatible request batching](daemon.md#two-kinds-of-batching) unless assembly retention is enabled. |
+| `GPUCC_KBUILD_CPP=native` | Experimental gpucc preprocessing, with GCC still used for requested dependencies. Uses the ordinary client path. Not the measured full build. |
+| `GPUCC_KBUILD_AUDIT` | Append a JSON record for each classified job, including role, compiler, preprocessing mode, source, output, working directory and exit status. For object provenance, inspect successful `core` records. |
+| `GPUCC_KBUILD_STATS` | Set before starting the daemon. Append one [CSV row per preprocessed batch](benchmarks.md#batch-statistics). |
+| `GPUCC_KEEP_ASM=1` | Keep assembly for inspection. This bypasses the preprocessed batch path; unset it to measure the normal path. |
 
-- **Kernel ABI & Code Model**: `-mcmodel=kernel` (`R_X86_64_32S`), `-mno-sse` / `-mno-mmx` / `-mno-red-zone`, `-funsigned-char`, `-nostdinc`, `-include`, and `%gs:` / `%fs:` per-CPU segment addressing.
-- **ELF Sections & Linkage**: `__attribute__((section("...")))` (including concatenated string literals like `".initcall" "6" ".init"`), custom section flags, `__attribute__((weak))`, `__attribute__((alias("...")))`, and native GPU `EXPORT_SYMBOL` emission.
-- **C11 & GNU Extensions**: `_Generic`, `__auto_type`, `__int128` / `cmpxchg16b`, `#pragma pack`, `__builtin_constant_p`, `__builtin_types_compatible_p`, `__builtin_choose_expr`, `__builtin_expect`, bit-manipulation builtins, compile-time dead-branch elimination, `__attribute__((cleanup(fn)))` (for Linux 6.12 `guard()` / `scoped_guard()`), and flexible-array-member initializers.
-- **GNU Extended Inline Assembly**: `asm`, `asm volatile`, `asm goto` (with `%l[label]` targets), full constraint/modifier support (`+`, `=@cc*`, tied operands, `%b0`/`%w0`/`%k0`/`%q0`/`%c0`/`%P0`), local explicit register variables, and GPU-side constant-propagating inlining for macros like `static_cpu_has`, `get_user`/`put_user`, `alternative`, and `BUILD_BUG_ON`.
+For macro errors the adapter normally suppresses GCC's expansion backtrace, not the error itself. Set `KCFLAGS=-ftrack-macro-expansion=2` for a diagnostic build. If an object fails, check that job's preprocessing, gpucc and assembler diagnostics before looking at the final link.
 
----
+## Earlier QEMU demonstration
 
-## Exact Accounting
+The [demo scripts](../demo/README.md) use Linux 6.12.6. They compile a prepared list of C sources with the native path, then use a separate link and boot procedure. The uniprocessor configuration included 695 C files and the expanded SMP configuration included 1,648. The SMP guest booted with two virtual CPUs and exercised PCI, VirtIO, loopback networking and tmpfs. Those checks do not apply to the newer defconfig image.
 
-- **C translation units**: **100%** (`1,648 / 1,648` for SMP; `695 / 695` for UP) are compiled by `gpucc` with **0 GCC C objects**.
-- **Hand-written `.S` assembly**: The kernel's hand-written `.S` assembly files and the outer 16-bit real-mode `bzImage` setup/decompressor wrapper are assembled/built by Kbuild around the `gpucc`-compiled `vmlinux`.
-- **Inline-asm hybrid merge**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU. The remaining ~8% containing complex directive/label inline `asm` (e.g., `.altinstructions`, `__ex_table`, `.static_call.text`) are compacted on GPU into tiny slices, assembled in-process on the host via `src/host_mini_x86_asm.hpp` (no external assembler processes for those functions), and merged into the GPU ELF64 `.o` in memory (`src/host_elf_merge.hpp`).
+### Native kernel support
 
----
+- The kernel code model, disabled red zone, unsigned plain `char`, per-CPU segment addressing and explicit include environment affect C lowering and the ABI.
+- Section attributes, weak and alias symbols, inline assembly constraints, `asm goto` and GNU C extensions support kernel headers and inline helpers.
+- The native path can combine GPU-emitted ELF with assembled fragments. Do not use its object emission profile to describe the Kbuild adapter's full assembly path.
 
-## QEMU boot verification for Linux 6.12.6
+### Native batch example
 
-The expanded SMP configuration booted with two virtual CPUs. The guest detected PCI and VirtIO devices, brought up networking, passed a loopback ping check, and verified a file in tmpfs. This check covers the older configuration only.
-
----
-
-## Native batch example for Linux 6.12.6
-
-This is the native compiler path, not the Kbuild command measured above. Set `K` to the prepared kernel tree and `OBJDIR` to the object output directory. Supply the C source list in `linux_cfiles.txt`.
+Set `K` to the prepared kernel tree and `OBJDIR` to the object output directory. Supply the C source list in `linux_cfiles.txt`, one source path per line. The correct forced headers and flags depend on the prepared configuration.
 
 ```bash
 ./build/gpucc --profile --batch-size 600 --outdir "$OBJDIR" \
@@ -107,5 +92,3 @@ This is the native compiler path, not the Kbuild command measured above. Set `K`
   '-DKBUILD_MODFILE="linux/vmlinux"' '-DKBUILD_BASENAME="vmlinux"' '-DKBUILD_MODNAME="vmlinux"' \
   @linux_cfiles.txt
 ```
-
-See [demo/README.md](../demo/README.md) for the side-by-side `gcc` vs. `gpucc` + QEMU race scripts.

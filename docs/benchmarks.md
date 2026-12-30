@@ -1,75 +1,58 @@
-# Benchmarks
+# Measuring gpucc
 
-All measurements below were collected on the same machine:
-- **GPU**: NVIDIA GeForce RTX 3090 (`sm_86`, 82 SMs, 24 GiB GDDR6X, CUDA 13.2)
-- **CPU**: AMD EPYC 7H12 (31.125 vCPUs via cgroup quota), Ubuntu 24.04
-- **Baselines**: `gcc 13.3.0`, `clang 18.1.3` (`-j32`)
+## Linux full build
 
-Warm-daemon timings use the zero-CUDA thin client (`build/gpucc-client`) communicating over a local Unix socket (`proc_wall` includes client startup and IPC).
+The fastest complete run built **Linux 6.18.71, x86-64 `defconfig`**, with `-j64` in **56.58 seconds**. The targets were `bzImage modules`. All figures below come from that single run. This is the minimum observed wall time, not a median, a portable job-count recommendation or a comparison with another compiler.
 
----
+The run used a fresh output directory and a new daemon with the [default Kbuild adapter](linux-kernel.md#toolchain-boundaries). It measured the whole toolchain, including host preprocessing, assembly and linking, not just GPU kernels. The audit covered 2,890 kernel and module C objects. The build produced `vmlinux`, the compressed boot image and nine modules. No boot was attempted for this configuration.
 
-## 1. End-to-End Compilation Time
+| Portion of the same build | Elapsed time |
+|---|---:|
+| Make startup through the `vmlinux.a` archive | 33.85 s |
+| After the archive through Make exit | 22.73 s |
 
-| Codebase | Files | LOC | `gpucc` Cold Wall | **`gpucc` Daemon Wall** *(GPU)* | `gcc -O0 -j32` | `clang -O0 -j32` | `gcc -O2 -j32` | `clang -O2 -j32` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Single file (`c99_torture.c`) | 1 | 231 | 150 ms | **15.9 ms** *(12.0 ms)* | 76.7 ms | 83.4 ms | 128.7 ms | 101.9 ms |
-| zlib 1.3.1 | 15 | 9.5K | 159 ms | **21.0 ms** *(15.0 ms)* | 132 ms | 106 ms | 441 ms | 432 ms |
-| Lua 5.4.7 | 33 | 23.9K | 171 ms | **29.5 ms** *(24.5 ms)* | 250 ms | 204 ms | 1,091 ms | 650 ms |
-| zstd 1.5.6 | 32 | 32.4K | 198 ms | **34.4 ms** *(29.1 ms)* | 1,610 ms | 1,202 ms | 6,564 ms | 3,397 ms |
-| mbedTLS 2.28.9 | 96 | 100.2K | 319 ms | **48.7 ms** *(42.5 ms)* | 368 ms | 321 ms | 953 ms | 784 ms |
-| SQLite 3.47 (amalgamation) | 2 | 293.9K | 212 ms | **62.8 ms** *(57.8 ms)* | 3,839 ms | 1,905 ms | 23,158 ms | 21,429 ms |
-| **5 Mid-Scale Combined** | **178** | **460.0K** | **1.06 s** | **196 ms** *(169 ms)* | **6.20 s** | **3.74 s** | **32.21 s** | **26.69 s** |
-| FFmpeg 7.1 (pure C99, 1 wave) | 1,891 | 905.1K | 426 ms | **215 ms** *(177 ms)* | 7.49 s | 7.09 s | 17.37 s | 17.18 s |
-| Linux 6.12.6 UP (QEMU, 1 wave) | 695 | 613.6K | 544 ms | **246 ms** *(197 ms)* | N/A\* | N/A\* | 11.55 s | 15.21 s |
-| Linux 6.12.6 SMP (QEMU, 3 waves) | 1,648 | 1.46M | 1.10 s | **567 ms** *(515 ms)* | N/A\* | N/A\* | 27.60 s | 38.03 s |
+The total is elapsed time from a monotonic clock. The archive boundary is an estimate from the output timestamp. The second interval includes object checks, linking, module work, symbol generation, compression and packaging. It is not all GPU compilation.
 
-*\*Linux 6.12.6 does not compile under GCC/Clang `-O0` because kernel `BUILD_BUG_ON` and constant-inlining checks require `-O2`. Full Kbuild `make -j32` takes 27.1 s (UP) and 54.5 s (SMP).*
+### Repeating the measurement
 
----
+1. Follow the [fresh build procedure](linux-kernel.md#fresh-build). Set `JOBS=64` to match this sample. Keep the kernel release, configuration, adapter and targets fixed. Use a new output directory and socket for every independent run.
+2. Use the default GCC preprocessing path. Unset `GPUCC_KEEP_ASM`. Set `GPUCC_KBUILD_AUDIT` and `GPUCC_KBUILD_STATS` to private, distinct output files before starting the daemon if you need the coverage and batch breakdown below.
+3. Time only the final Make invocation for `bzImage modules`. Include automatic daemon startup and wait for Make to finish. Do not include the compiler build, `defconfig`, post-build inspection or daemon shutdown. A fresh output directory does not imply a cold operating-system file cache.
+4. Check the exit status, image and module files. Count distinct successful `core` output paths, not all compiler invocations: probes, assembly and separate images have their own roles. Do not equate a built image with a boot test.
 
-## 2. Per-Stage GPU Pipeline Breakdown (Warm Daemon)
+## Batch statistics
 
-| Codebase | Waves | PP Size | Tokens | Live Funcs | VFS+H2D | PP | DFA+Tok+Idx | Decl+Sort | ParseIR | OptRA+Lower | ELF | D2H+Disk | GPU Total | Wall Total |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **SQLite 3.47** | 1 | 3.4 MB | 0.83M | 3,017 | 0.4 ms | 13.9 ms | 0.5 ms | 20.1 ms | 16.7 ms | 6.3 ms | 0.3 ms | 1.1 ms | **57.8 ms** | **59.6 ms** |
-| **FFmpeg 7.1** | 1 | 93.0 MB | 21.5M | 32,126 | 5.2 ms | 29.3 ms | 5.5 ms | 35.4 ms | 95.8 ms | 14.0 ms | 1.1 ms | 21.7 ms | **180.9 ms** | **209.8 ms** |
-| **Linux 6.12 UP** | 1 | 232.3 MB | 54.9M | 53,564 | 4.0 ms | 44.9 ms | 13.1 ms | 68.4 ms | 63.1 ms | 5.1 ms | 2.3 ms | 33.8 ms | **196.8 ms** | **241.8 ms** |
-| **Linux 6.12 SMP** | 3 | 495.5 MB | 113.8M | 134,353 | 5.3 ms | 119.7 ms | 28.2 ms | 174.8 ms | 169.1 ms | 14.6 ms | 8.5 ms | 24.3 ms | **514.8 ms** | **561.7 ms** |
+The measured run sent **2,890 TUs in 205 batches**, averaging 14.10 TUs per batch. 164 batches reached the 16-job limit. Make job count, batch width and GPU occupancy are different quantities.
 
-*On cold runs, building the Multi-PCH (`K=20`) cache adds ~131 ms (FFmpeg), ~195 ms (Linux UP), and ~222 ms (Linux SMP).*
+The [daemon](daemon.md) appends a headerless CSV record for each preprocessed Kbuild batch. Columns are listed in file order. Duration columns are in milliseconds.
 
-**Peak RTX 3090 Frontend Throughput**:
-- **9-State DFA Monoid Scan**: 122–141 GB/s
-- **SMEM-Staged Lexer + Classifier**: 5.76 billion tokens/s
-- **Vectorized Brace Indexer**: 37.35 billion tokens/s
-- **Parallel GPU ELF64 Emitter**: 45–88 GB/s
+| Column | Meaning |
+|---:|---|
+| 1 | TU count |
+| 2 | Input buffer size in bytes |
+| 3 | Wait from the **first** request's arrival until batch processing starts |
+| 4 | Read and stage input |
+| 5 | Lexer and structural index |
+| 6 | Declaration analysis |
+| 7 | Parse to IR, including inlining work |
+| 8 | Optimization and register allocation |
+| 9 | Compact assembly packing and device-to-host transfer |
+| 10 | Elapsed batch service time, excluding queue wait |
 
----
+Column 10 summed to **31.32 s**. Within those batches, declaration analysis accounted for 9.06 s and optimization and allocation for 11.72 s. Service time includes work not listed separately in columns 4–9. It excludes the GCC preprocessing step, client-side assembly and publication of the final object. Batch service overlaps other Make jobs; **do not add it to wall time**. Column 3 is neither a per-TU wait distribution nor time spent executing on the GPU.
 
-## 3. Generated x86-64 Code Size & Runtime
+## Native compiler profiling
 
-All 5 binaries below were compiled from unmodified C99 sources, linked into native x86-64 executables, and verified to produce **bit-identical output** compared to `gcc -O2`:
+For a standalone compile, add `--profile`. Here the input is a repository regression test; compiling it is not a kernel build or a runtime benchmark.
 
-| Workload | `gpucc` `.text` | `gcc -O0` `.text` | `gcc -O2` `.text` | `gpucc` Time | `gcc -O0` Time | `clang -O0` Time | `gcc -O2` Time |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **zlib** (4 MB compress) | 140 KB | 123 KB | 80 KB | **0.093 s** | 0.112 s | 0.104 s | 0.036 s |
-| **Lua 5.4** (`fib(32)`) | 497 KB | 310 KB | 230 KB | **0.908 s** | 0.497 s | 0.463 s | 0.198 s |
-| **zstd** (4 MB compress) | **792 KB** | 1,601 KB | 641 KB | **0.059 s** | 0.033 s | 0.033 s | 0.019 s |
-| **mbedTLS** (16 MB SHA-256) | 1,336 KB | 807 KB | 622 KB | **0.674 s** | 0.176 s | 0.221 s | 0.093 s |
-| **SQLite** (10K SQL rows) | 2,411 KB | 1,406 KB | 1,216 KB | **0.095 s** | 0.061 s | 0.066 s | 0.038 s |
-
----
-
-## 4. Reproducing Benchmarks
-
-```bash
-# Fetch the 5 mid-scale C99 codebases (pass --all for FFmpeg 7.1 + Linux 6.12.6)
-bash scripts/fetch_benchmarks.sh
-
-# Run generated-code size & execution runtime benchmarks
-python3 scripts/bench_runtime.py
-
-# Run full compile-time benchmarks
-python3 scripts/bench.py
+```sh
+./build/gpucc --arch=D -O2 --profile -c tests/opt_packed.c -o build/profile.o
 ```
+
+The header identifies the backend, TU and wave counts and active modes such as `[O2]`, `[Daemon]` and `[Multi-PCH]`. On Arch D, compare `ParseIR` and `OptRA` separately from `Lower` and `ELF`. `GPU_Total` sums selected pipeline stages. `Wall_Total` covers the compiler's internal interval, not process startup, IPC and final executable linking. Measure the invoking process for user-visible latency. Separate cold runs from requests to an already running daemon.
+
+## Generated code and other workloads
+
+To compare **program execution** rather than compilation, build the same input with and without `-O2`, link it with the same libraries, and verify results against a reference before timing. Keep the input and timing loop fixed. Do not use compile profiles to infer the speed of the generated binary.
+
+The repository also has [source acquisition](../scripts/fetch_benchmarks.sh), [compile-time](../scripts/bench.py) and [generated-code](../scripts/bench_runtime.py) scripts for separate workloads such as zlib, Lua, zstd, mbedTLS and SQLite. They are not the harness for the result above. The older Linux workload assumes prepared trees and external boot helpers. The runtime script's native Arch D mode does not pass `-O2`. The [QEMU demo](../demo/README.md) uses a different kernel version and build boundary.
