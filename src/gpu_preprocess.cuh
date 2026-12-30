@@ -6698,6 +6698,42 @@ __global__ void k_vfs_propagate_heavy_macros(
     }
 }
 
+static constexpr uint32_t PP_CONT_LIMIT = 49152u;
+
+// With zero initial depth count unmatched opens across the entire gap. With a
+// pending call, split only at a balanced line boundary: the line that closes
+// one call can already contain the beginning of the next.
+__device__ __noinline__ int pp_scan_paren_bal(const char* s, uint32_t len, int bal, uint32_t& out_close_pos) {
+    const bool continuing = bal > 0;
+    out_close_pos = UINT32_MAX;
+    bool in_lcom = false, in_bcom = false, in_str = false, in_chr = false;
+    for (uint32_t p = 0; p < len; p++) {
+        char ch = s[p];
+        if (in_lcom) {
+            if (ch != '\n') continue;
+            in_lcom = false;
+        }
+        if (in_bcom) { if (ch == '*' && p + 1 < len && s[p + 1] == '/') { in_bcom = false; p++; } continue; }
+        if (in_str || in_chr) {
+            if (ch == '\\' && p + 1 < len) { p++; continue; }
+            if ((in_str && ch == '"') || (in_chr && ch == '\'')) { in_str = false; in_chr = false; }
+            continue;
+        }
+        if (ch == '/' && p + 1 < len && s[p + 1] == '/') { in_lcom = true; p++; continue; }
+        if (ch == '/' && p + 1 < len && s[p + 1] == '*') { in_bcom = true; p++; continue; }
+        if (ch == '"') { in_str = true; continue; }
+        if (ch == '\'') { in_chr = true; continue; }
+        if (ch == '(') bal++;
+        else if (ch == ')' && bal > 0) bal--;
+        else if (continuing && bal == 0 && ch == '\n' && (p == 0 || s[p - 1] != '\\')) {
+            out_close_pos = p + 1;
+            return 0;
+        }
+    }
+    if (continuing && bal == 0) out_close_pos = len;
+    return bal;
+}
+
 // Parallel 1-thread-per-directive gap classifier (fast even on 9MB single-file sqlite3.c!)
 __global__ void k_vfs_classify_gaps(
     GpuVfs vfs,
@@ -6782,30 +6818,12 @@ __global__ void k_vfs_classify_gaps(
             gf |= (uint8_t)(cl << 4);
         }
         if (has_heavy) gf |= GAP_HAS_HEAVY;
-    } else if (glen <= 8192u) {
+    } else if (glen <= PP_CONT_LIMIT) {
         uint8_t dk = d_dirs[did].kind;
         bool is_cond = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
         if (is_cond) {
-            int pbal = 0;
-            uint32_t p = gs;
-            while (p < ge) {
-                unsigned char c = (unsigned char)data[p];
-                if (c == '(') { pbal++; p++; continue; }
-                if (c == ')') { if (pbal > 0) pbal--; p++; continue; }
-                if (c == '/' && p + 1 < ge && data[p+1] == '/') {
-                    p += 2; while (p < ge && data[p] != '\n') p++; continue;
-                }
-                if (c == '/' && p + 1 < ge && data[p+1] == '*') {
-                    p += 2; while (p + 1 < ge && !(data[p] == '*' && data[p+1] == '/')) p++;
-                    if (p + 1 < ge) p += 2; continue;
-                }
-                if (c == '"' || c == '\'') {
-                    char q = (char)c; p++;
-                    while (p < ge && data[p] != q) { if (data[p] == '\\' && p + 1 < ge) p += 2; else p++; }
-                    if (p < ge) p++; continue;
-                }
-                p++;
-            }
+            uint32_t unused;
+            int pbal = pp_scan_paren_bal(data + gs, glen, 0, unused);
             if (pbal > 0) {
                 gf |= GAP_UNBAL_OPEN_PAREN;
                 uint8_t cl = (pbal < 15) ? (uint8_t)pbal : (uint8_t)15u;
@@ -7111,57 +7129,24 @@ __device__ __noinline__ void run_pp_skeleton_one(
     uint32_t cont_leader = UINT32_MAX;
     uint32_t cont_bytes  = 0;
 
-    auto scan_paren_bal = [&](const char* s, uint32_t len, int bal, uint32_t& out_close_pos) -> int {
-        out_close_pos = UINT32_MAX;
-        bool in_lcom = false, in_bcom = false, in_str = false, in_chr = false;
-        for (uint32_t p = 0; p < len; p++) {
-            char ch = s[p];
-            if (in_lcom) { if (ch == '\n') in_lcom = false; continue; }
-            if (in_bcom) { if (ch == '*' && p + 1 < len && s[p + 1] == '/') { in_bcom = false; p++; } continue; }
-            if (in_str || in_chr) {
-                if (ch == '\\' && p + 1 < len) { p++; continue; }
-                if ((in_str && ch == '"') || (in_chr && ch == '\'')) { in_str = false; in_chr = false; }
-                continue;
-            }
-            if (ch == '/' && p + 1 < len && s[p + 1] == '/') { in_lcom = true; p++; continue; }
-            if (ch == '/' && p + 1 < len && s[p + 1] == '*') { in_bcom = true; p++; continue; }
-            if (ch == '"') { in_str = true; continue; }
-            if (ch == '\'') { in_chr = true; continue; }
-            if (ch == '(') { bal++; }
-            else if (ch == ')') {
-                if (bal > 0) {
-                    bal--;
-                    if (bal == 0 && out_close_pos == UINT32_MAX) {
-                        uint32_t q = p + 1;
-                        while (q < len && s[q] != '\n') q++;
-                        if (q < len) q++;
-                        out_close_pos = q;
-                        return 0;
-                    }
-                }
-            }
-        }
-        return bal;
-    };
-
     auto emit_gap_with_cont = [&](const PpIncFrame& fr, uint32_t rel_s, uint32_t rel_e, uint32_t line_s, uint8_t gflags, uint32_t cur_did, bool before_cond_dir) {
         if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
         const char* fdata = vfs.d_data + fr.data_off;
         if (cont_pbal > 0 && fr.file_id == cont_fid && cont_leader < nchunks) {
             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
             uint32_t close_rel = UINT32_MAX;
-            int nbal = scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
-            if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
+            int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
+            if (close_rel != UINT32_MAX && cont_bytes + close_rel <= PP_CONT_LIMIT) {
                 emit_chunk(fr.file_id, fr.data_off + rel_s, close_rel, line_s, CHK_CONT_PREV, UINT32_MAX);
                 my_chunks[cont_leader].epoch = st.epoch;
                 cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0;
                 for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                 rel_s += close_rel;
-                cur_did = UINT32_MAX;
-                gflags = 0;
                 if (rel_s >= rel_e) return;
-                // Fall through to emit remainder normally (and check if it opens a new unbalanced paren!)
-            } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
+                // The consumed prefix ended at depth zero, so the gap's unmatched
+                // opens belong to this suffix. Only the full-gap split plan is invalid.
+                cur_did = UINT32_MAX;
+            } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= PP_CONT_LIMIT) {
                 emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, CHK_CONT_PREV, UINT32_MAX);
                 my_chunks[cont_leader].epoch = st.epoch;
                 cont_pbal = nbal;
@@ -7177,23 +7162,12 @@ __device__ __noinline__ void run_pp_skeleton_one(
             ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
             PpChunk& lc = my_chunks[nchunks - 1];
-            if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
+            if (lc.src_len > 0 && lc.src_len <= PP_CONT_LIMIT && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                 // O(1) exact pbal from k_vfs_classify_gaps upper 4 bits (eliminates 5M+ clk scan_paren_bal on sqlite3.c!)
                 int b = (int)(gflags >> 4);
                 if (b == 0 || b >= 15) {
-                    uint32_t dummy_close = UINT32_MAX;
-                    b = scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, dummy_close);
-                    if (dummy_close != UINT32_MAX) {
-                        uint32_t pos = dummy_close;
-                        b = 0;
-                        while (pos < lc.src_len) {
-                            uint32_t sub_c = UINT32_MAX;
-                            b = scan_paren_bal(vfs.d_data + lc.src_off + pos, lc.src_len - pos, 0, sub_c);
-                            if (sub_c == UINT32_MAX) break;
-                            pos += sub_c;
-                            b = 0;
-                        }
-                    }
+                    uint32_t unused;
+                    b = pp_scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, unused);
                 }
                 if (b > 0) {
                     lc.flags  = (lc.flags & ~(CHK_RAW_COPY_SAFE | CHK_CACHEABLE)) | CHK_HAS_CONT;
@@ -8510,40 +8484,6 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
     return false;
 }
 
-// Outlined cold helper for unbalanced-paren continuation scan (keeps k_pp_skeleton_fast hot loop tiny!)
-__device__ __noinline__ int pp_scan_paren_bal(const char* s, uint32_t len, int bal, uint32_t& out_close_pos) {
-    out_close_pos = UINT32_MAX;
-    bool in_lcom = false, in_bcom = false, in_str = false, in_chr = false;
-    for (uint32_t p = 0; p < len; p++) {
-        char ch = s[p];
-        if (in_lcom) { if (ch == '\n') in_lcom = false; continue; }
-        if (in_bcom) { if (ch == '*' && p + 1 < len && s[p + 1] == '/') { in_bcom = false; p++; } continue; }
-        if (in_str || in_chr) {
-            if (ch == '\\' && p + 1 < len) { p++; continue; }
-            if ((in_str && ch == '"') || (in_chr && ch == '\'')) { in_str = false; in_chr = false; }
-            continue;
-        }
-        if (ch == '/' && p + 1 < len && s[p + 1] == '/') { in_lcom = true; p++; continue; }
-        if (ch == '/' && p + 1 < len && s[p + 1] == '*') { in_bcom = true; p++; continue; }
-        if (ch == '"') { in_str = true; continue; }
-        if (ch == '\'') { in_chr = true; continue; }
-        if (ch == '(') { bal++; }
-        else if (ch == ')') {
-            if (bal > 0) {
-                bal--;
-                if (bal == 0 && out_close_pos == UINT32_MAX) {
-                    uint32_t q = p + 1;
-                    while (q < len && s[q] != '\n') q++;
-                    if (q < len) q++;
-                    out_close_pos = q;
-                    return 0;
-                }
-            }
-        }
-    }
-    return bal;
-}
-
 // 32-lane warp-parallel dep verification for cached p1hdr headers!
 __device__ __forceinline__ bool pp_verify_deps_warp(
     uint32_t lane, const PpTuState& st, const PpVfsShared& sh,
@@ -8870,15 +8810,17 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
                 uint32_t close_rel = UINT32_MAX;
                 int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
-                if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
+                if (close_rel != UINT32_MAX && cont_bytes + close_rel <= PP_CONT_LIMIT) {
                     emit_chunk(fr.file_id, fr.data_off + rel_s, close_rel, line_s, CHK_CONT_PREV, UINT32_MAX);
                     my_chunks[cont_leader].epoch = lst.epoch;
                     cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0;
                     for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                     rel_s += close_rel;
-                    cur_did = UINT32_MAX; gflags = 0;
                     if (rel_s >= rel_e) return;
-                } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
+                    // The consumed prefix ended at depth zero, so the gap's unmatched
+                    // opens belong to this suffix. Only the full-gap split plan is invalid.
+                    cur_did = UINT32_MAX;
+                } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= PP_CONT_LIMIT) {
                     emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, CHK_CONT_PREV, UINT32_MAX);
                     my_chunks[cont_leader].epoch = lst.epoch;
                     cont_pbal = nbal;
@@ -8898,20 +8840,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             if (before_cond_dir && cont_pbal == 0 && nchunks > prev_nc && ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
                 PpChunk& lc = my_chunks[nchunks - 1];
-                if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
+                if (lc.src_len > 0 && lc.src_len <= PP_CONT_LIMIT && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                     int b = (int)(gflags >> 4);
                     if (b == 0 || b >= 15) {
-                        uint32_t dummy_close = UINT32_MAX;
-                        b = pp_scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, dummy_close);
-                        if (dummy_close != UINT32_MAX) {
-                            uint32_t pos = dummy_close; b = 0;
-                            while (pos < lc.src_len) {
-                                uint32_t sub_c = UINT32_MAX;
-                                b = pp_scan_paren_bal(vfs.d_data + lc.src_off + pos, lc.src_len - pos, 0, sub_c);
-                                if (sub_c == UINT32_MAX) break;
-                                pos += sub_c; b = 0;
-                            }
-                        }
+                        uint32_t unused;
+                        b = pp_scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, unused);
                     }
                     if (b > 0) {
                         lc.flags  = (lc.flags & ~(CHK_RAW_COPY_SAFE | CHK_CACHEABLE)) | CHK_HAS_CONT;

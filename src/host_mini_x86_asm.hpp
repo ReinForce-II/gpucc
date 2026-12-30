@@ -2,7 +2,6 @@
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
-#include "gpu_ir.cuh"
 #include "host_elf_merge.hpp"
 #include <cstdint>
 #include <cstring>
@@ -456,8 +455,8 @@ struct HostX64Enc {
     inline void patch_branch(uint32_t disp_at, uint32_t target_pos) {
         patch32(disp_at, (uint32_t)((int32_t)target_pos - (int32_t)(disp_at + 4)));
     }
-    inline void call_sym(int32_t sym_idx) {
-        emit8(0xE8);
+    inline void call_sym(int32_t sym_idx, bool tail=false) {
+        emit8(tail ? 0xE9 : 0xE8);
         add_reloc(pos(), sym_idx, R_X86_64_PLT32, -4);
         emit32(0);
     }

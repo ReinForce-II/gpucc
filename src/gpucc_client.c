@@ -5,12 +5,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #define DAEMON_MAGIC 0x47505543u /* "GPUC" */
 #define DCMD_COMPILE 1u
+#define DCMD_KBUILD 3u
 #define DCMD_STOP    2u
 
 static const char *const ENV_KEYS[] = {
@@ -160,16 +163,22 @@ static int resolve_daemon_exe(char *out, size_t out_sz) {
 }
 
 int main(int argc, char **argv) {
-    int stop_cmd = 0;
+    int stop_cmd = 0, kbuild_pp = 0;
     const char *sock_path = NULL;
     char default_sock[128];
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--daemon-stop") == 0) {
             stop_cmd = 1;
+        } else if (strcmp(argv[i], "--kbuild-pp") == 0) {
+            kbuild_pp = 1;
         } else if (strcmp(argv[i], "--daemon-sock") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         }
+    }
+    if (kbuild_pp && (stop_cmd || argc < 6 || strcmp(argv[argc-4], "-c") || strcmp(argv[argc-3], "-o"))) {
+        fprintf(stderr, "gpucc-client: --kbuild-pp requires -c -o object source.i\n");
+        return 1;
     }
     if (!sock_path) {
         const char *env_s = getenv("GPUCC_DAEMON_SOCK");
@@ -183,8 +192,15 @@ int main(int argc, char **argv) {
 
     int fd = connect_daemon_sock(sock_path);
     if (fd < 0 && !stop_cmd) {
+        // Serialize only the cold start. Other clients recheck under the
+        // lock, then submit concurrently for the lifetime of the daemon.
+        char path[sizeof(((struct sockaddr_un *)0)->sun_path) + 6];
+        if (snprintf(path, sizeof(path), "%s.lock", sock_path) >= (int)sizeof(path)) return 1;
+        int lock = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (lock < 0 || flock(lock, LOCK_EX) != 0) { perror("gpucc-client: daemon lock"); return 1; }
+        fd = connect_daemon_sock(sock_path);
         char exe_path[4096];
-        if (resolve_daemon_exe(exe_path, sizeof(exe_path))) {
+        if (fd < 0 && resolve_daemon_exe(exe_path, sizeof(exe_path))) {
             pid_t pid = fork();
             if (pid == 0) {
                 setsid();
@@ -206,6 +222,7 @@ int main(int argc, char **argv) {
                 if (fd >= 0) break;
             }
         }
+        close(lock);
     }
     if (fd < 0) {
         if (stop_cmd) _exit(0);
@@ -215,7 +232,8 @@ int main(int argc, char **argv) {
 
     uint8_t stack_req[16384];
     Buf req = { stack_req, 0, sizeof(stack_req), 0 };
-    if (!buf_u32(&req, DAEMON_MAGIC) || !buf_u32(&req, stop_cmd ? DCMD_STOP : DCMD_COMPILE)) {
+    uint32_t cmd = stop_cmd ? DCMD_STOP : kbuild_pp ? DCMD_KBUILD : DCMD_COMPILE;
+    if (!buf_u32(&req, DAEMON_MAGIC) || !buf_u32(&req, cmd)) {
         close(fd);
         _exit(1);
     }
@@ -256,13 +274,30 @@ int main(int argc, char **argv) {
         _exit(1);
     }
 
+    // Each make job owns its assembler, stderr, object path and exit status.
+    // A valid assembly reply is *not* a successful compilation until as exits.
+    int gas = -1;
+    if (kbuild_pp) {
+        gas = memfd_create("gpucc-gas", MFD_CLOEXEC);
+        if (gas < 0) { perror("gpucc-client: assembly buffer"); return 1; }
+    }
     uint32_t rc_u = 1;
     if (!read_u32_fd(fd, &rc_u) ||
-        !relay_str_fd(fd, STDOUT_FILENO) ||
+        !relay_str_fd(fd, kbuild_pp ? gas : STDOUT_FILENO) ||
         !relay_str_fd(fd, STDERR_FILENO)) {
-        close(fd);
+        fprintf(stderr, "gpucc-client: incomplete response from %s\n", sock_path);
         _exit(1);
     }
     close(fd);
+    if (kbuild_pp && !rc_u) {
+        if (lseek(gas, 0, SEEK_END) <= 0 || lseek(gas, 0, SEEK_SET) < 0 ||
+            dup2(gas, STDIN_FILENO) < 0) {
+            fprintf(stderr, "gpucc-client: missing assembly for %s\n", argv[argc - 1]);
+            return 1;
+        }
+        execl("/usr/bin/as", "as", "--64", "-o", argv[argc - 2], "--", (char *)NULL);
+        perror("gpucc-client: /usr/bin/as");
+        return 1;
+    }
     _exit((int)(int32_t)rc_u);
 }

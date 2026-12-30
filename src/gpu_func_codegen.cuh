@@ -25,7 +25,7 @@ static constexpr uint32_t FC_MAX_RETS     = 512;
 struct SwitchCaseRec {
     int64_t  val;
     uint32_t target_pos;  // code offset of case body
-    uint8_t  is_default;
+    uint8_t  range_start; // O2: the next record holds this interval's inclusive upper bound
 };
 
 struct SwitchFrame {
@@ -318,6 +318,8 @@ struct FuncCompilerT {
     int32_t      err_code;
     FuncProf*    prof;
 #ifdef GPUCC_ARCH_D_ONLY
+    uint32_t                 scope_frame_limit;
+    bool                     has_copy_result;
     ParFuncDesc*             par_desc;
     ParChunkResult*          par_chunk_res;
     DeferredLocalStaticInit* d_def_static;
@@ -521,6 +523,12 @@ struct FuncCompilerT {
             }
             if (popped_const) const_memo_epoch++;
             num_ltypedefs = sc->ltypedef_base[scope_depth];
+#ifdef GPUCC_ARCH_D_ONLY
+            // In long dispatch functions unrelated cases otherwise share
+            // one address-taken slot, preventing even scalar promotion. Keep
+            // distinct local ranges within a bounded user-space frame.
+            if (scope_frame_limit && frame_used<=scope_frame_limit) reclaim_frame=false;
+#endif
             if (reclaim_frame && scope_depth >= 1u &&
                 num_labels == sc->scope_label_base[scope_depth] &&
                 frame_used > sc->scope_frame_base[scope_depth]) {
@@ -1115,14 +1123,49 @@ struct FuncCompilerT {
         return false;
     }
 
+    // A sequenced operand can change a local before the next operand runs.
+    // During lookahead the local cache still describes the incoming state.
+    __device__ __noinline__ bool uses_cached_local(uint32_t s, uint32_t e) const {
+        if (!has_any_const_local) return false;
+        for (uint32_t i=s; i<e; ++i)
+            if (cur.kinds[i]==TK_IDENT && (const_local_bloom & (1ULL << (cur.vals[i]&63)))) {
+                int li=find_local(cur.vals[i],cur.src+cur.offs[i],cur.lens[i]);
+                if (li>=0 && sc->locals[li].known_kind==1) return true;
+            }
+        return false;
+    }
+
     // Short-circuit constant-boolean evaluator for `if (cond)` dead-branch elimination:
     // Handles `0 && runtime()`, `runtime() && 0`, `1 || runtime()`, `runtime() || 1`,
     // `likely(0 && ...)`, `flags & 0`, `!1`, and constant-return `static inline`!
     // If `out_has_se` is non-null, sets `*out_has_se = true` when a runtime operand must still
     // be evaluated for side effects before taking the known constant branch!
+    // Fold only complete, narrow literals. As in strcmp, an embedded NUL
+    // terminates the comparison and bytes above 127 compare unsigned.
+    __device__ __noinline__ bool literal_strcmp(uint32_t s, uint32_t end, int64_t& value) const {
+        if (s+6!=end || cur.kinds[s]!=TK_IDENT || cur.vals[s]!=decl_fnv1a_cstr("__builtin_strcmp") ||
+            !dev_streq_cstr(cur.src+cur.offs[s],cur.lens[s],"__builtin_strcmp") ||
+            cur.kinds[s+1]!=TK_LPAREN || cur.kinds[s+2]!=TK_STR || cur.kinds[s+3]!=TK_COMMA ||
+            cur.kinds[s+4]!=TK_STR || cur.kinds[s+5]!=TK_RPAREN) return false;
+        const char* a=cur.src+cur.offs[s+2];
+        const char* b=cur.src+cur.offs[s+4];
+        if (*a!='"' || *b!='"') return false;
+        auto next=[](const char* p,uint32_t& i,uint32_t n) -> unsigned {
+            if (i>=n) return 0;
+            if (p[i]!='\\') return (unsigned char)p[i++];
+            ++i;
+            return (unsigned char)decode_escape_char(p,i,n);
+        };
+        for (uint32_t i=1,j=1;;) {
+            unsigned x=next(a,i,cur.lens[s+2]-1), y=next(b,j,cur.lens[s+4]-1);
+            if (x!=y || !x) { value=(x>y)-(x<y); return true; }
+        }
+    }
+
     __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr) {
         ConstProfGuard _pg(prof);
         if (bdep > 48 || s >= e || e - s > 16384) return false;
+        if (literal_strcmp(s,e,out_val)) return true;
         uint32_t orig_s = s, orig_e = e;
         if (orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
@@ -1275,6 +1318,7 @@ struct FuncCompilerT {
         if (qpos != UINT32_MAX && cpos != UINT32_MAX) {
             int64_t cv = 0; bool cse = false;
             if (is_range_const_bool(s, qpos, cv, bdep + 1, out_has_se ? &cse : nullptr)) {
+                if (cse && uses_cached_local(qpos+1,e)) return memo_bstore(false,0,false,false);
                 if (cv != 0) {
                     if (qpos + 1 == cpos) { if (out_has_se && cse) *out_has_se = true; out_val = 1; return memo_bstore(true, 1, cse, false); }
                     bool tse = false;
@@ -1301,6 +1345,7 @@ struct FuncCompilerT {
             while (true) {
                 int64_t sv = 0; bool sse = false;
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
+                if (any_se && uses_cached_local(seg_s,p)) return memo_bstore(false,0,false,false);
                 if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
                     if (sse) any_se = true;
                     if (sv != 0) {
@@ -1347,6 +1392,7 @@ struct FuncCompilerT {
             while (true) {
                 int64_t sv = 0; bool sse = false;
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
+                if (any_se && uses_cached_local(seg_s,p)) return memo_bstore(false,0,false,false);
                 if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
                     if (sse) any_se = true;
                     if (sv == 0) {
@@ -1574,6 +1620,95 @@ struct FuncCompilerT {
         emit_load_slow(tid, base_reg, disp, seg);
     }
 
+#ifdef GPUCC_ARCH_D_ONLY
+    static constexpr uint32_t O2_COPY_MAX = 32;
+
+    // Unaligned integer moves are legal on x86. Partition the range exactly:
+    // no over-read at a page boundary and no duplicate accesses for odd tails.
+    // Leave both address registers intact for chained aggregate assignments.
+    __device__ __noinline__ void emit_small_copy(uint8_t dst, int32_t d, uint8_t src, int32_t s, uint32_t n) {
+        uint8_t tmp = dst == R10 ? R11 : R10;
+        for (uint32_t i = 0; i < n;) {
+            uint32_t left = n - i;
+            int32_t from = s + (int32_t)i, to = d + (int32_t)i;
+            if (left >= 8) {
+                a.mov_rm64(tmp, src, from); a.mov_mr64(dst, to, tmp); i += 8;
+            } else if (left >= 4) {
+                a.mov_rm32(tmp, src, from); a.mov_mr32(dst, to, tmp); i += 4;
+            } else if (left >= 2) {
+                a.movzx_rm16(tmp, src, from); a.mov_mr16(dst, to, tmp); i += 2;
+            } else {
+                a.movzx_rm8(tmp, src, from); a.mov_mr8(dst, to, tmp); ++i;
+            }
+        }
+    }
+
+    __device__ __noinline__ bool is_memcpy_decl(const SymRec& s, const TypeRec& ft) const {
+        if (s.kind != SYM_FUNC || s.linkage != LINK_EXTERN || s.section != SEC_UNDEF ||
+            s.is_defined || s.is_alias || s.is_weak || s.asm_name_len || s.no_inline || s.keep_out_of_line ||
+            ft.kind != TY_FUNC || ft.is_variadic ||
+            ((s.name_off & 0x80000000u) && (s.name_off & 0x3fffffffu) + s.name_len >= env->synth_cap) ||
+            !dev_streq_cstr(tu_str_ptr(*env, cur.src, s.name_off), s.name_len, "memcpy")) return false;
+        auto void_ptr = [&](uint32_t tid) {
+            const TypeRec& t = env->types[tid];
+            return t.kind == TY_PTR && t.size == 8 && !t.addr_space && t.base == TID_VOID;
+        };
+        if (!void_ptr(ft.base)) return false;
+        // find_or_add_extern_func creates an unprototyped synthetic symbol only
+        // for the explicit builtin. Never infer a prototype for a plain call.
+        if (!ft.members_count) return (s.name_off & 0x80000000u) && cur.pos &&
+            cur.kinds[cur.pos - 1] == TK_BUILTIN_MEMCPY;
+        if (ft.members_count != 3) return false;
+        const FuncParamRec* param = env->params + ft.members_start;
+        return void_ptr(param[0].type_id) && void_ptr(param[1].type_id) &&
+               param[2].type_id == TID_U64;
+    }
+
+    // The ordinary left-to-right argument evaluator has already run. Only a
+    // single immediate can replace the size expression; the source pointer is
+    // still in RAX before that immediate and its temporary spill.
+    __device__ __noinline__ void emit_small_memcpy(uint32_t dst_begin, uint32_t src_begin,
+            uint32_t size_begin, int32_t dst_slot, uint32_t n) {
+        auto local = [&](uint32_t begin, uint32_t end) {
+            if (end != begin + 2) return false;
+            const IrOp& op = a.ops[begin];
+            return op.op == IR_LEA && op.r1 == RAX && op.r2 == RBP && !op.flags &&
+                   op.aux >= n && (int64_t)op.imm < 0;
+        };
+        bool local_dst = local(dst_begin, src_begin), local_src = local(src_begin, size_begin);
+        int32_t d = local_dst ? (int32_t)a.ops[dst_begin].imm : 0;
+        int32_t s = local_src ? (int32_t)a.ops[src_begin].imm : 0;
+        a.pos = size_begin - 1; // discard only the compiler's source spill and size immediate
+        if (local_src) a.pos = src_begin;
+        if (local_dst) {
+            // Do not shift the source expression: it can contain branches.
+            uint32_t extent = a.ops[dst_begin].aux;
+            a.ops[dst_begin] = {}; a.ops[dst_begin+1] = {};
+            emit_small_copy(RBP, d, local_src ? RBP : RAX, s, n);
+            a.lea(RAX, RBP, d, extent);
+            has_copy_result = true;
+        } else {
+            a.mov_rm64(RCX, RBP, dst_slot);
+            emit_small_copy(RCX, 0, local_src ? RBP : RAX, s, n);
+            a.mov_rr64(RAX, RCX);
+        }
+    }
+
+    // A discarded memcpy result must not make its destination address-taken.
+    // Only eliminate a LEA immediately killed on its fallthrough path, keeping
+    // every instruction index (including a possible label on the kill) intact.
+    __device__ __noinline__ void discard_dead_frame_addresses() {
+        for (uint32_t i = 3; i + 1 < a.pos; ++i) {
+            IrOp& addr = a.ops[i];
+            if (addr.op != IR_LEA || addr.r1 != RAX || addr.r2 != RBP || addr.flags) continue;
+            const IrOp& next = a.ops[i+1];
+            if (next.r1 == RAX && (next.op == IR_MOV_RI64 || next.op == IR_MOV_RI32 ||
+                (next.r2 != RAX && (next.op == IR_LEA ||
+                 (next.op >= IR_MOV_RM64 && next.op <= IR_MOVZX_RM16))))) addr = {};
+        }
+    }
+#endif
+
     // Store RAX (or XMM0) of type `tid` into [base_reg + disp]
     // For aggregates: RAX holds src address -> memcpy `t.size` bytes to [base_reg + disp]!
     __device__ __noinline__ void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
@@ -1596,6 +1731,12 @@ struct FuncCompilerT {
             case TY_F64: case TY_F80: a.movsd_mx(base_reg, disp, XMM0); break;
             case TY_STRUCT: case TY_UNION: case TY_I128: case TY_U128:
                 if (t.size > 0) {
+#ifdef GPUCC_ARCH_D_ONLY
+                    if ((env->compile_flags & CF_OPT_O2) && !seg && !t.addr_space && t.size <= O2_COPY_MAX) {
+                        emit_small_copy(base_reg, disp, RAX, 0, t.size);
+                        break;
+                    }
+#endif
                     a.push(RDI); a.push(RSI); a.push(RCX);
                     a.mov_rr64(RSI, RAX);
                     a.lea(RDI, base_reg, disp, t.size ? t.size : 8);
@@ -2260,9 +2401,18 @@ struct FuncCompilerT {
         int32_t f_before_args = frame_used;
         bool any_arg_expr_alloc = false;
 
+#ifdef GPUCC_ARCH_D_ONLY
+        bool copy_call = (env->compile_flags & CF_OPT_O2) && direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
+            env->syms[direct_sym].name_len == 6 && env->syms[direct_sym].name_hash == fnv1a_hash("memcpy", 6) &&
+            is_memcpy_decl(env->syms[direct_sym], ft);
+        uint32_t dst_begin = a.pos, src_begin = 0;
+#endif
         cur.match(TK_LPAREN);
         while (cur.pos < cur.end && cur.kind() != TK_RPAREN && cur.kind() != TK_EOF) {
             uint32_t arg_before = cur.pos;
+#ifdef GPUCC_ARCH_D_ONLY
+            uint32_t arg_begin = a.pos;
+#endif
             int32_t f_pre_arg = frame_used;
             ExprVal av;
             uint8_t ak0 = cur.kind();
@@ -2308,6 +2458,25 @@ struct FuncCompilerT {
             if (frame_used != f_pre_arg) any_arg_expr_alloc = true;
             uint32_t atid = ty_decay(*env, av.type_id);
 
+#ifdef GPUCC_ARCH_D_ONLY
+            if (copy_call) {
+                const TypeRec& t = env->types[atid];
+                if (nargs < 2) {
+                    if (nargs == 1) src_begin = arg_begin;
+                    copy_call = t.kind == TY_PTR && t.size == 8 && !t.addr_space && !env->types[t.base].addr_space;
+                } else {
+                    int64_t size;
+                    if (nargs == 2 && cur.kind() == TK_RPAREN && ty_is_int(t) &&
+                        a.try_get_single_imm(arg_begin, size) && (uint64_t)size <= O2_COPY_MAX) {
+                        emit_small_memcpy(dst_begin, src_begin, arg_begin, args[0].rbp_off, (uint32_t)size);
+                        cur.pos++;
+                        if (!any_arg_expr_alloc) frame_used = f_before_args;
+                        return {rtid, false, 0, 0};
+                    }
+                    copy_call = false;
+                }
+            }
+#endif
             // Convert argument to parameter type (or default argument promotions for variadics!)
             if (nargs < (int)nparams) {
                 uint32_t ptid = env->params[ft.members_start + nargs].type_id;
@@ -2344,6 +2513,9 @@ struct FuncCompilerT {
                         else a.movsd_mx(RBP, as.rbp_off, XMM0);
                     } else {
                         a.mov_mr64(RBP, as.rbp_off, RAX);
+#ifdef GPUCC_ARCH_D_ONLY
+                        if ((env->compile_flags & CF_OPT_O2) && !a.overflow) a.ops[a.pos-1].aux=O2_ARG_SLOT;
+#endif
                     }
                 }
             }
@@ -2416,6 +2588,9 @@ struct FuncCompilerT {
                 stk_off += nq * 8;
             } else {
                 a.mov_rm64(RAX, RBP, args[i].rbp_off);
+#ifdef GPUCC_ARCH_D_ONLY
+                if ((env->compile_flags & CF_OPT_O2) && !a.overflow && !ty_is_float(at)) a.ops[a.pos-1].aux=O2_ARG_SLOT;
+#endif
                 a.mov_mr64(RSP, stk_off, RAX);
                 stk_off += 8;
             }
@@ -2442,6 +2617,9 @@ struct FuncCompilerT {
                 else a.movsd_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off);
             } else {
                 a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);
+#ifdef GPUCC_ARCH_D_ONLY
+                if ((env->compile_flags & CF_OPT_O2) && !a.overflow) a.ops[a.pos-1].aux=O2_ARG_SLOT;
+#endif
             }
         }
 
@@ -2719,6 +2897,27 @@ struct FuncCompilerT {
             uint64_t h = cur.tok_val();
             const char* nm = cur.tok_str();
             uint32_t nl = cur.tok_len();
+            if (cur.kind(1)==TK_LPAREN && h==decl_fnv1a_cstr("__builtin_isdigit") &&
+                dev_streq_cstr(nm,nl,"__builtin_isdigit")) {
+                cur.pos+=2;
+                ExprVal arg=gen_assign(depth+1);
+                emit_cast(arg.type_id,TID_I32);
+                cur.match(TK_RPAREN);
+                a.sub_ri32(RAX,'0'); a.cmp_ri32(RAX,10); a.setcc(CC_B,RAX);
+                return {TID_I32,false,0,0};
+            }
+            if (cur.kind(1)==TK_LPAREN && h==decl_fnv1a_cstr("__builtin_strcmp") &&
+                dev_streq_cstr(nm,nl,"__builtin_strcmp")) {
+                int64_t v;
+                if (cur.pos+6<=cur.end && literal_strcmp(cur.pos,cur.pos+6,v)) {
+                    cur.pos+=6; a.mov_ri64(RAX,(uint64_t)v);
+                    return {TID_I32,false,0,0};
+                }
+                ++cur.pos;
+                int32_t sid=find_or_add_extern_func("strcmp",6,TID_I32);
+                if (sid>=0) return gen_call(env->syms[sid].type_id,sid,depth+1);
+                return {TID_I32,false,0,0};
+            }
             // C99 __func__ / __FUNCTION__ / __PRETTY_FUNCTION__ (hash-filtered: 0 d_src reads for 99.9% of idents!)
             constexpr uint64_t H_FUNC   = decl_fnv1a_cstr("__func__");
             constexpr uint64_t H_FN     = decl_fnv1a_cstr("__FUNCTION__");
@@ -2753,6 +2952,10 @@ struct FuncCompilerT {
                     emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
                     if (env->types[lv.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[lv.type_id]) && env->types[lv.type_id].kind != TY_VA_LIST) {
                         emit_load(lv.type_id, RAX, 0);
+#ifdef GPUCC_ARCH_D_ONLY
+                        if ((env->compile_flags & CF_OPT_O2) && !a.overflow && env->syms[lv.rbp_off].literal_data)
+                            a.ops[a.pos-1].aux=O2_LITERAL_READ;
+#endif
                     }
                     return {lv.type_id, true, 0, 0};
                 }
@@ -2801,6 +3004,10 @@ struct FuncCompilerT {
                 emit_sym_addr(RAX, (uint32_t)sid);
                 if (env->types[sr.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[sr.type_id]) && env->types[sr.type_id].kind != TY_VA_LIST) {
                     emit_load(sr.type_id, RAX, 0);
+#ifdef GPUCC_ARCH_D_ONLY
+                    if ((env->compile_flags & CF_OPT_O2) && !a.overflow && env->syms[sid].literal_data)
+                        a.ops[a.pos-1].aux=O2_LITERAL_READ;
+#endif
                 }
                 return {sr.type_id, true, 0, 0};
             }
@@ -3208,6 +3415,7 @@ struct FuncCompilerT {
         }
         if (k == TK_BUILTIN_UNREACHABLE) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            if (env->compile_flags & CF_KBUILD) a.ud2();
             return {TID_VOID, false, 0, 0};
         }
         if (k == TK_BUILTIN_TRAP) {
@@ -3359,6 +3567,34 @@ struct FuncCompilerT {
         return {TID_I32, false, 0, 0};
     }
 
+#ifdef GPUCC_ARCH_D_ONLY
+    // An array member of a local object does not escape just because [] was
+    // lowered through its address. Match only this expression's complete base
+    // and constant subscript; keep the original load width and signedness.
+    __device__ __noinline__ bool try_frame_index(uint32_t begin, uint32_t elem_tid) {
+        const TypeRec& elem = env->types[elem_tid];
+        if (a.overflow || (a.pos != begin+3 && a.pos != begin+4) ||
+            !(ty_is_int(elem) || elem.kind == TY_PTR) || !elem.size) return false;
+        const IrOp& base = a.ops[begin];
+        const IrOp& push = a.ops[a.pos-2];
+        int64_t index;
+        if (base.op != IR_LEA || base.r1 != RAX || base.r2 != RBP || base.flags ||
+            push.op != IR_PUSH || push.r1 != RAX || !a.try_get_single_imm(a.pos-1, index) ||
+            (uint64_t)index >= base.aux / elem.size) return false;
+        uint64_t off = (uint64_t)index * elem.size;
+        if (a.pos == begin+4) {
+            const IrOp& field = a.ops[begin+1];
+            if (field.op != IR_ADD_RI64 || field.r1 != RAX || field.imm > base.aux) return false;
+            off += field.imm;
+        }
+        if (off + elem.size > base.aux) return false;
+        int32_t disp = (int32_t)(base.imm + off);
+        a.pos = begin;
+        emit_load(elem_tid, RBP, disp);
+        return true;
+    }
+#endif
+
     __device__ __noinline__ ExprVal gen_postfix(int depth) {
         // Arch E Fast-Path: direct stack-local scalar `i++` / `i--` (ZERO IR_LEA, ZERO PUSH/POP -> unblocks RegAlloc!)
         if (cur.kind() == TK_IDENT && (cur.kind(1) == TK_INC || cur.kind(1) == TK_DEC)) {
@@ -3447,6 +3683,14 @@ struct FuncCompilerT {
                 a.push(RAX);
                 ExprVal iv = gen_expr(depth + 1);
                 cur.match(TK_RBRACK);
+#ifdef GPUCC_ARCH_D_ONLY
+                if ((env->compile_flags & CF_OPT_O2) && !new_as && env->types[v.type_id].kind == TY_ARRAY &&
+                    cur.kind() != TK_INC && cur.kind() != TK_DEC && (cur.kind() < TK_ASSIGN || cur.kind() > TK_OR_ASSIGN) &&
+                    try_frame_index(save_code, elem_tid)) {
+                    v = {elem_tid, true, 0, 0};
+                    continue;
+                }
+#endif
                 if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
                 // Handle reversed `idx[ptr]` too!
                 if (env->types[v.type_id].kind != TY_PTR && env->types[v.type_id].kind != TY_ARRAY &&
@@ -3466,6 +3710,15 @@ struct FuncCompilerT {
                 }
                 if (env->types[elem_tid].kind != TY_ARRAY && !ty_is_agg(env->types[elem_tid])) {
                     emit_load(elem_tid, RAX, 0, new_as);
+#ifdef GPUCC_ARCH_D_ONLY
+                    if ((env->compile_flags & CF_OPT_O2) && !a.overflow && !new_as &&
+                        env->types[v.type_id].kind==TY_ARRAY && save_pos+1<cur.end &&
+                        cur.kinds[save_pos]==TK_IDENT && cur.kinds[save_pos+1]==TK_LBRACK) {
+                        const IrOp& base=a.ops[save_code];
+                        if (base.op==IR_LEA_RIP_RELOC && base.r2==REL_SYM && base.imm<env->num_syms &&
+                            env->syms[base.imm].literal_data) a.ops[a.pos-1].aux=O2_LITERAL_READ;
+                    }
+#endif
                 }
                 v = {elem_tid, true, 0, 0, new_as};
             } else if (k == TK_DOT || k == TK_ARROW) {
@@ -3833,9 +4086,18 @@ struct FuncCompilerT {
                 a.mov_rr64(RAX, RCX);
                 uint32_t esz = env->types[lt.base].size;
                 if (esz > 1) {
-                    a.mov_ri64(RCX, esz);
-                    a.cqo();
-                    a.idiv64(RCX);
+#ifdef GPUCC_ARCH_D_ONLY
+                    // A defined pointer difference is an exact multiple of the
+                    // element size, even when the result is negative.
+                    if ((env->compile_flags & CF_OPT_O2) && !(esz & (esz-1))) {
+                        a.sar_i64(RAX, (uint8_t)(__ffs(esz)-1));
+                    } else
+#endif
+                    {
+                        a.mov_ri64(RCX, esz);
+                        a.cqo();
+                        a.idiv64(RCX);
+                    }
                 }
                 return TID_I64;
             } else {
@@ -5375,6 +5637,13 @@ struct FuncCompilerT {
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             uint32_t copy_n = (slen < t.size) ? slen : t.size;
+#ifdef GPUCC_ARCH_D_ONLY
+            if ((env->compile_flags & CF_OPT_O2) && !t.addr_space && copy_n <= O2_COPY_MAX) {
+                a.lea_rip_reloc(R11, roff, 0, REL_RODATA);
+                emit_small_copy(RBP, base_rbp_off, R11, 0, copy_n);
+                return;
+            }
+#endif
             a.push(RDI); a.push(RSI); a.push(RCX);
             a.lea_rip_reloc(RSI, roff, 0, REL_RODATA);
             a.lea(RDI, RBP, base_rbp_off, t.size ? t.size : 8);
@@ -5846,6 +6115,7 @@ struct FuncCompilerT {
                 if (fk_after == TK_SEMI) {
                     const TypeRec& vt = env->types[ftid];
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                    if (env->compile_flags & CF_INIT_ZERO) emit_zero_stack(slot, vt.size);
                     add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                     cur.pos = fp + 2u;
                     return;
@@ -5882,6 +6152,7 @@ struct FuncCompilerT {
                 }
             }
         }
+        uint32_t decl_begin = cur.pos;
         uint16_t flags = 0, align_ov = 0;
         DeclAttrInfo base_attr{};
         LocalTypedefTable lt = get_ltabs();
@@ -6030,6 +6301,8 @@ struct FuncCompilerT {
                         // Register symbol & local BEFORE emit_global_init so self-referential initializers
                         // (e.g. `LIST_HEAD_INIT(fn##_na.list)` in `register_nmi_handler`) resolve to `sym_idx`!
                         sr.section = ssec;
+                        sr.literal_data = !num_ltypedefs && !dattr.sec_len && !dattr.asm_len &&
+                            o2_literal_data(cur, *env, decl_begin, name_tok, decl_tid, dflags, ssec);
                         sr.val = (int64_t)doff;
                         uint32_t sym_idx = atomicAdd(&env->num_syms, 1u);
                         if (sym_idx < env->max_syms) env->syms[sym_idx] = sr;
@@ -6183,6 +6456,7 @@ struct FuncCompilerT {
                         }
                     }
                     add_local(nh, no, nl, decl_tid, slot, 0, l_kval, l_kk, l_ksym);
+                    if (!has_init && (env->compile_flags & CF_INIT_ZERO)) emit_zero_stack(slot, vt.size);
                     if (has_init) {
                         bool fast_init_done = false;
                         if (!ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
@@ -6227,8 +6501,14 @@ struct FuncCompilerT {
         }
         cur.pos++; // consume TK_ASM
         bool is_goto = false;
+#ifdef GPUCC_ARCH_D_ONLY
+        bool keep_effects = false;
+#endif
         while (cur.kind() == TK_VOLATILE || cur.kind() == TK_CONST || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO) {
             if (cur.kind() == TK_GOTO) is_goto = true;
+#ifdef GPUCC_ARCH_D_ONLY
+            if (cur.kind() == TK_VOLATILE) keep_effects = true;
+#endif
             cur.pos++;
         }
         if (cur.kind() != TK_LPAREN) { cur.match(TK_SEMI); return; }
@@ -6359,9 +6639,6 @@ struct FuncCompilerT {
             return;
         }
 
-        // Real inline assembly -> mark TU for hybrid GAS `.s` + `/usr/bin/as`!
-        atomicOr(&env->has_real_asm, 1u);
-
         struct AsmOp {
             uint64_t name_hash;
             uint32_t name_off, name_len;
@@ -6371,6 +6648,7 @@ struct FuncCompilerT {
             int64_t  imm_val;
             int32_t  addr_slot;
             int32_t  val_slot;
+            int32_t  mem_disp;
             uint32_t lbl_off, lbl_len;
             uint8_t  kind;          // 0=reg, 1=mem_reg, 2=mem_sym, 3=imm_const, 4=imm_sym, 5=cc_flag, 6=goto_lbl
             uint8_t  reg;           // 0..15
@@ -6394,6 +6672,10 @@ struct FuncCompilerT {
         int n_ops = 0;
         int n_outputs = 0;
         uint32_t clobber_mask = 0;
+#ifdef GPUCC_ARCH_D_ONLY
+        bool simple_constraints = true;
+        bool scan_constraints = true;
+#endif
 
         auto parse_cc_str = [](const char* s, uint32_t l) -> uint8_t {
             if (dev_streq_cstr(s, l, "e") || dev_streq_cstr(s, l, "z")) return CC_E;
@@ -6418,6 +6700,9 @@ struct FuncCompilerT {
         auto parse_operand_list = [&](bool is_out) {
             while (cur.pos < cur.end && cur.kind() != TK_COLON) {
                 if (n_ops >= MAX_ASM_OPS) {
+#ifdef GPUCC_ARCH_D_ONLY
+                    simple_constraints = scan_constraints = false;
+#endif
                     while (cur.pos < cur.end && cur.kind() != TK_COLON) cur.pos++;
                     break;
                 }
@@ -6442,6 +6727,18 @@ struct FuncCompilerT {
                 // Constraint string
                 char cstr[64];
                 uint32_t clen = decode_strs(cstr, 63);
+#ifdef GPUCC_ARCH_D_ONLY
+                bool reg = dev_streq_cstr(cstr,clen,"r");
+                if (is_out) {
+                    bool out = dev_streq_cstr(cstr,clen,"+r") || dev_streq_cstr(cstr,clen,"=r");
+                    simple_constraints &= out;
+                    scan_constraints &= out;
+                } else {
+                    simple_constraints &= reg || dev_streq_cstr(cstr,clen,"m");
+                    scan_constraints &= n_ops == 1 ? (reg || dev_streq_cstr(cstr,clen,"rm") || dev_streq_cstr(cstr,clen,"mr"))
+                                                  : (n_ops == 2 && dev_streq_cstr(cstr,clen,"0"));
+                }
+#endif
                 uint32_t ci = 0;
                 while (ci < clen && cstr[ci] != ',') {
                     char ch = cstr[ci++];
@@ -6468,7 +6765,7 @@ struct FuncCompilerT {
                     else if (ch == 'p') { op.allow_imm = 1; op.allow_reg = 1; }
                     else if (ch == 'i' || ch == 'n' || ch == 'N' || ch == 'I' || ch == 'J' ||
                              ch == 'K' || ch == 'L' || ch == 'M' || ch == 'e' || ch == 'Z' || ch == 's') {
-                        op.allow_imm = 1;
+                        op.allow_imm = ch;
                     } else if (ch >= '0' && ch <= '9') {
                         int tidx = ch - '0';
                         while (ci < clen && cstr[ci] >= '0' && cstr[ci] <= '9') tidx = tidx * 10 + (cstr[ci++] - '0');
@@ -6526,6 +6823,10 @@ struct FuncCompilerT {
                         else if (dev_streq_cstr(r, rl, "r13") || dev_streq_cstr(r, rl, "r13d")) clobber_mask |= (1u << R13);
                         else if (dev_streq_cstr(r, rl, "r14") || dev_streq_cstr(r, rl, "r14d")) clobber_mask |= (1u << R14);
                         else if (dev_streq_cstr(r, rl, "r15") || dev_streq_cstr(r, rl, "r15d")) clobber_mask |= (1u << R15);
+#ifdef GPUCC_ARCH_D_ONLY
+                        else if (dev_streq_cstr(cl,cll,"memory")) keep_effects = true;
+                        else if (!dev_streq_cstr(cl,cll,"cc")) simple_constraints = scan_constraints = false;
+#endif
                         if (!cur.match(TK_COMMA)) break;
                     }
                     if (cur.match(TK_COLON)) {
@@ -6597,7 +6898,23 @@ struct FuncCompilerT {
             if (op.kind == 5 || op.kind == 6 || op.fixed_reg >= 0 || op.tied_to >= 0) continue;
             if (!op.is_output && op.allow_imm) {
                 int64_t iv = 0;
-                if (is_range_pure_const(op.expr_s, op.expr_e, iv)) {
+                // x86-64 ALU immediates sign-extend imm32. With a register
+                // alternative materialize larger constants instead of truncating.
+                // Pure immediate constraints also occur in directives and movabs.
+                auto fits_imm = [&](int64_t v) {
+                    if (!op.allow_reg) return true;
+                    switch (op.allow_imm) {
+                        case 'I': return (uint64_t)v < 32;
+                        case 'J': return (uint64_t)v < 64;
+                        case 'K': return v == (int8_t)v;
+                        case 'L': return v == 255 || v == 65535 || v == 4294967295LL;
+                        case 'M': return (uint64_t)v < 4;
+                        case 'N': return (uint64_t)v < 256;
+                        case 'Z': return v == (uint32_t)v;
+                        default:  return v == (int32_t)v;
+                    }
+                };
+                if (is_range_pure_const(op.expr_s, op.expr_e, iv) && fits_imm(iv)) {
                     op.kind = 3; op.imm_val = iv; continue;
                 }
                 uint32_t gsid = 0; int64_t gadd = 0;
@@ -6670,8 +6987,324 @@ struct FuncCompilerT {
             }
         }
 
+        uint32_t touch_mask = used_regs | clobber_mask;
+        bool direct = false;
+#ifdef GPUCC_ARCH_D_ONLY
+        // Validate the whole template before producing IR. Keep the straight-line
+        // text path for forms we can classify but cannot express as typed ops.
+        struct AsmAdd {
+            int32_t value; // immediate or displacement
+            int8_t src;    // operand number, -1 for an immediate
+            uint8_t width;
+            bool indirect, carry;
+        };
+        AsmAdd adds[MAX_ASM_OPS];
+        int n_adds = 0;
+        bool typed = !clobber_mask;
+        bool scan = false, reverse = false, wide_dst = false, count_zeros = false;
+        uint8_t scan_width = 0;
+        bool tied = scan_constraints && n_ops == 3 && ops[2].tied_to == 0 && !ops[0].is_rw;
+        bool can_scan = scan_constraints && !clobber_mask && n_outputs == 1 && (n_ops == 2 || tied);
+        auto inspect_template = [&]() -> bool {
+            if ((!simple_constraints && !can_scan) || is_goto || !n_outputs || tpl_len >= 4094 || cur.pos != cur.end ||
+                (touch_mask & (O2_CALLEE_REGS | (1u << RSP) | (1u << RBP))) ||
+                (used_regs & clobber_mask) || __popc(used_regs) != n_ops - (int)tied) return false;
+            for (int i=0; i<n_ops; ++i)
+                if (ops[i].kind > 1 || ops[i].fixed_reg >= 0 || ops[i].is_reg_var ||
+                    (ops[i].tied_to >= 0 && !(tied && i == 2)) || ops[i].is_early) return false;
+            uint32_t pos = 0;
+            auto take = [&](char c) {
+                if (pos >= tpl_len || tpl[pos] != c) return false;
+                ++pos;
+                return true;
+            };
+            auto spaces = [&]() { while (take(' ') || take('\t') || take('\r')) {} };
+            auto number = [&]() {
+                uint32_t start = pos;
+                while (pos < tpl_len && tpl[pos] >= '0' && tpl[pos] <= '9') ++pos;
+                return start != pos;
+            };
+            auto literal = [&](int64_t& value) {
+                if (pos+2<tpl_len && tpl[pos]=='0' && (tpl[pos+1]=='x' || tpl[pos+1]=='X')) {
+                    pos+=2;
+                    uint32_t first=pos;
+                    value=0;
+                    while (pos<tpl_len) {
+                        char c=tpl[pos];
+                        if (c>='0' && c<='9') value=value*16+(c-'0');
+                        else if (c>='a' && c<='f') value=value*16+(c-'a'+10);
+                        else if (c>='A' && c<='F') value=value*16+(c-'A'+10);
+                        else break;
+                        if (value>0x80000000ll) return false;
+                        ++pos;
+                    }
+                    return pos!=first;
+                }
+                uint32_t start = pos;
+                if (!number()) return false;
+                // Leading zeros select octal in GAS. Leave those to the assembler.
+                if (pos-start > 1 && tpl[start] == '0') typed = false;
+                value = 0;
+                for (uint32_t i=start; i<pos && typed; ++i) {
+                    value = value*10 + (tpl[i]-'0');
+                    if (value > 0x80000000ll) { typed = false; value = 0; }
+                }
+                return true;
+            };
+            auto placeholder = [&](bool scan_dst = false) -> int {
+                if (!take('%')) return -1;
+                if (scan_dst) wide_dst = take('q');
+                uint32_t start = pos;
+                if (take('[')) {
+                    ++start;
+                    while (pos < tpl_len && tpl[pos] != ']') ++pos;
+                    uint32_t len = pos-start;
+                    if (!len || !take(']')) return -1;
+                    for (int i=0; i<n_ops; ++i)
+                        if (dev_streq(cur.src+ops[i].name_off, ops[i].name_len, tpl+start, len)) return i;
+                    return -1;
+                }
+                if (!number() || pos-start > 2) return -1;
+                int i = tpl[start]-'0';
+                if (pos-start == 2) i = i*10 + tpl[start+1]-'0';
+                return i < n_ops ? i : -1;
+            };
+            bool any = false;
+            while (pos < tpl_len) {
+                spaces();
+                if (pos == tpl_len) break;
+                if (take(';') || take('\n')) continue;
+                uint32_t start = pos;
+                while (pos < tpl_len && tpl[pos] >= 'a' && tpl[pos] <= 'z') ++pos;
+                const char* op = tpl+start;
+                bool suffix = pos > start && (tpl[pos-1] == 'q' || tpl[pos-1] == 'l');
+                uint32_t len = pos-start-(uint32_t)suffix;
+                uint8_t width = !suffix ? 0 : tpl[pos-1] == 'q' ? 8 : 4;
+                count_zeros = dev_streq_cstr(op,len,"tzcnt") || dev_streq_cstr(op,len,"lzcnt");
+                if (!any && can_scan && (count_zeros || dev_streq_cstr(op,len,"bsr") || dev_streq_cstr(op,len,"bsf"))) {
+                    scan = true;
+                    reverse = count_zeros ? op[0]=='l' : op[2]=='r';
+                    scan_width = width;
+                    spaces();
+                    if (placeholder() != 1) return false;
+                    spaces();
+                    if (!take(',')) return false;
+                    spaces();
+                    if (placeholder(true) != 0) return false;
+                    do { spaces(); } while (take(';') || take('\n'));
+                    return pos == tpl_len;
+                }
+                if ((!simple_constraints && !tied) || !suffix) return false;
+                bool add = dev_streq_cstr(op,len,"add"), carry = dev_streq_cstr(op,len,"adc");
+                if (!(add || carry ||
+                      dev_streq_cstr(op,len,"sub") || dev_streq_cstr(op,len,"sbb") ||
+                      dev_streq_cstr(op,len,"and") || dev_streq_cstr(op,len,"or") ||
+                      dev_streq_cstr(op,len,"xor") || dev_streq_cstr(op,len,"mov"))) return false;
+                // Do not infer a carry input from instructions outside this asm.
+                typed &= (add || (carry && any)) && n_adds < MAX_ASM_OPS;
+                spaces();
+                int source = -1;
+                int64_t value = 0;
+                bool indirect = false;
+                if (pos < tpl_len && tpl[pos] == '%') {
+                    source = placeholder();
+                    if (source < 0) return false;
+                } else {
+                    indirect = !take('$');
+                    if (!indirect || !take('(')) {
+                        bool neg = take('-');
+                        if (!literal(value)) return false;
+                        if (indirect && take('*')) {
+                            int64_t scale;
+                            if (!literal(scale)) return false;
+                            value *= scale;
+                        }
+                        if (neg) value = -value;
+                        if (value != (int32_t)value) typed = false;
+                        if (indirect && !take('(')) return false;
+                    }
+                    if (indirect) {
+                        source = placeholder();
+                        if (source < 0 || ops[source].kind != 0 || !take(')')) return false;
+                    }
+                }
+                spaces();
+                if (!take(',')) return false;
+                spaces();
+                int dst = placeholder();
+                if (dst < 0 || dst >= n_outputs || ops[dst].kind != 0) return false;
+                spaces();
+                if (pos < tpl_len && !take(';') && !take('\n')) return false;
+                if (typed) adds[n_adds++] = {(int32_t)value, (int8_t)source, width, indirect, carry};
+                any = true;
+            }
+            return any;
+        };
+        bool recognized = (env->compile_flags & CF_OPT_O2) && inspect_template();
+        bool straight = recognized && !scan && !tied;
+        int32_t out_local = -1;
+        auto try_direct_operands = [&]() -> bool {
+            if (n_outputs != 1) return false;
+            if (!scan && !ops[0].is_rw) {
+                // A matching register input initializes the destination. Reuse
+                // normal expression evaluation for both inputs exactly once.
+                if (!typed || !tied || ops[1].kind || ops[0].reg!=RAX || ops[1].reg!=RCX ||
+                    ops[0].expr_e!=ops[0].expr_s+1 ||
+                    cur.kinds[ops[0].expr_s]!=TK_IDENT) return false;
+                uint32_t tok=ops[0].expr_s;
+                int li=find_local(cur.vals[tok],cur.src+cur.offs[tok],cur.lens[tok]);
+                if (li<0) return false;
+                const LocalVar& v=sc->locals[li];
+                const TypeRec& t=env->types[v.type_id];
+                if (v.kind || v.rbp_off>=0 || v.known_kind>2 || !ty_is_int(t) || (t.size!=4 && t.size!=8)) return false;
+                for (int j=0; j<n_adds; ++j)
+                    if (adds[j].indirect || adds[j].width!=t.size) return false;
+                ops[0].size_bytes=t.size;
+                out_local=li;
+                int32_t slot=alloc_stack(8,8);
+                for (int i=1; i<=2; ++i) {
+                    cur.pos=ops[i].expr_s; cur.end=ops[i].expr_e;
+                    gen_assign(depth+1);
+                    if (i==1) a.mov_mr64(RBP,slot,RAX);
+                }
+                // R_POOL assigns RAX to the output, then RCX to the input.
+                a.mov_rm64(ops[1].reg,RBP,slot);
+                return true;
+            }
+            // Validate all tokens and displacements before emitting even the first load.
+            int32_t locals[9]; // caller-saved GP registers only
+            int count = n_ops - (int)tied;
+            uint32_t aliases = 0;
+            for (int i=0; i<count; ++i) {
+                const AsmOp& op = ops[i];
+                uint32_t s = op.expr_s;
+                if (op.kind && typed && s < op.expr_e && cur.kinds[s] == TK_STAR) {
+                    // A dependency-only "m" (*(const char (*)[N])p) contributes
+                    // an address evaluation, not another read of N bytes.
+                    if (op.expr_e < s+11 || cur.kinds[s+1] != TK_LPAREN) return false;
+                    s += 2;
+                    if (cur.kinds[s] == TK_CONST) ++s;
+                    if (cur.kinds[s] == TK_UNSIGNED || cur.kinds[s] == TK_SIGNED) ++s;
+                    if (op.expr_e != s+9 || cur.kinds[s] != TK_CHAR_KW ||
+                        cur.kinds[s+1] != TK_LPAREN || cur.kinds[s+2] != TK_STAR || cur.kinds[s+3] != TK_RPAREN ||
+                        cur.kinds[s+4] != TK_LBRACK || cur.kinds[s+5] != TK_INT || !cur.vals[s+5] ||
+                        cur.kinds[s+6] != TK_RBRACK || cur.kinds[s+7] != TK_RPAREN) return false;
+                    s += 8;
+                    aliases |= 1u << i;
+                } else if (op.expr_e != s + (op.kind ? 4u : 1u)) return false;
+                if (cur.kinds[s] != TK_IDENT) return false;
+                int li = find_local(cur.vals[s], cur.src+cur.offs[s], cur.lens[s]);
+                if (li < 0) return false;
+                const LocalVar& lv = sc->locals[li];
+                const TypeRec& t = env->types[lv.type_id];
+                if (lv.kind || lv.known_kind > (typed ? 2 : 0) || lv.rbp_off >= 0 || t.addr_space || t.is_vla ||
+                    !(ty_is_int(t) || t.kind == TY_PTR) || (t.size != 4 && t.size != 8)) return false;
+                if (aliases & (1u << i)) {
+                    if (t.kind != TY_PTR || t.size != 8 || env->types[t.base].addr_space) return false;
+                } else if (op.kind) {
+                    if (t.kind != TY_PTR || t.size != 8 || cur.kinds[s+1] != TK_LBRACK ||
+                        cur.kinds[s+2] != TK_INT || cur.kinds[s+3] != TK_RBRACK) return false;
+                    const TypeRec& elem = env->types[t.base];
+                    if (!elem.is_complete || elem.is_vla || elem.addr_space ||
+                        !(ty_is_int(elem) || elem.kind == TY_PTR) || (elem.size != 4 && elem.size != 8) ||
+                        cur.vals[s+2] > 0x7fffffffu / elem.size) return false;
+                }
+                locals[i] = li;
+            }
+            auto local_type = [&](int i) -> const TypeRec& { return env->types[sc->locals[locals[i]].type_id]; };
+            const TypeRec& out = local_type(0);
+            uint32_t seed = 0;
+            if (scan) {
+                const TypeRec& in = local_type(1);
+                if (!ty_is_int(out) || !ty_is_int(in) || (scan_width && scan_width != in.size) ||
+                    (wide_dst ? 8u : out.size) != in.size) return false;
+                scan_width = in.size;
+                if (tied) {
+                    // A matching input seeds the destination for a zero source.
+                    uint32_t s = ops[2].expr_s, e = ops[2].expr_e;
+                    bool neg = s < e && cur.kinds[s] == TK_MINUS;
+                    if (neg) ++s;
+                    if (out.size != 4 || wide_dst || e != s+1 || cur.kinds[s] != TK_INT || cur.vals[s] > UINT32_MAX)
+                        return false;
+                    seed = neg ? 0u - (uint32_t)cur.vals[s] : (uint32_t)cur.vals[s];
+                }
+            } else if (typed) {
+                for (int j=0; j<n_adds; ++j) {
+                    AsmAdd& step = adds[j];
+                    if (step.width != out.size) return false;
+                    int i = step.src;
+                    if (i < 0) continue;
+                    const TypeRec& t = local_type(i);
+                    if (step.indirect) {
+                        if (t.kind != TY_PTR || t.size != 8 || env->types[t.base].addr_space) return false;
+                    } else if (ops[i].kind) {
+                        if ((aliases & (1u << i)) || env->types[t.base].size != step.width) return false;
+                        step.indirect = true;
+                        step.value = (int32_t)(cur.vals[ops[i].expr_s+2] * step.width);
+                    } else if (t.size != step.width) return false;
+                }
+            }
+            // Read each C input once, in operand order. Repeated uses of a
+            // placeholder share its register, not distinct volatile evaluations.
+            for (int i=0; i<count; ++i) {
+                AsmOp& op = ops[i];
+                const LocalVar& lv = sc->locals[locals[i]];
+                const TypeRec& t = env->types[lv.type_id];
+                op.size_bytes = t.size;
+                if (!i && !op.is_rw) continue;
+                if (!typed && op.kind) op.mem_disp = (int32_t)(cur.vals[op.expr_s+2]*env->types[t.base].size);
+                if (t.size == 8) a.mov_rm64(op.reg, RBP, lv.rbp_off);
+                else a.mov_rm32(op.reg, RBP, lv.rbp_off);
+            }
+            if (tied) a.mov_ri32(ops[0].reg, seed);
+            out_local = locals[0];
+            return true;
+        };
+        auto finish_direct = [&]() {
+            LocalVar& out = sc->locals[out_local];
+            if (ops[0].size_bytes == 8) a.mov_mr64(RBP, out.rbp_off, ops[0].reg);
+            else a.mov_mr32(RBP, out.rbp_off, ops[0].reg);
+            out.known_kind = 0;
+            ++const_memo_epoch;
+            cur = saved_cur;
+            cur.pos = after_semi;
+        };
+        direct = recognized && try_direct_operands();
+        if (direct && typed) {
+            ++asm_seq;
+            uint8_t dst = ops[0].reg;
+            if (scan) {
+                uint8_t op = reverse ? (scan_width == 8 ? IR_BSR64 : IR_BSR32)
+                                     : (scan_width == 8 ? IR_BSF64 : IR_BSF32);
+                if (count_zeros) op = reverse ? (scan_width == 8 ? IR_LZCNT64 : IR_LZCNT32)
+                                               : (scan_width == 8 ? IR_TZCNT64 : IR_TZCNT32);
+                a.emit_ir(op, dst, ops[1].reg);
+            } else {
+                for (int j=0; j<n_adds; ++j) {
+                    const AsmAdd& step = adds[j];
+                    bool q = step.width == 8;
+                    if (step.src < 0) {
+                        uint8_t op = step.carry ? (q ? IR_ADC_RI64 : IR_ADC_RI32) : (q ? IR_ADD_RI64 : IR_ADD_RI32);
+                        a.emit_ir(op, dst, 0, (uint64_t)(int64_t)step.value);
+                    } else {
+                        uint8_t op = step.carry ? (q ? IR_ADC_RR64 : IR_ADC_RR32) : (q ? IR_ADD_RR64 : IR_ADD_RR32);
+                        uint8_t reg = ops[step.src].reg;
+                        if (step.indirect) a.emit_ir(IR_XMEM, dst, reg, (uint64_t)(int64_t)step.value, op);
+                        else a.emit_ir(op, dst, reg);
+                    }
+                }
+            }
+            if (keep_effects) a.asm_barrier();
+            finish_direct();
+            return;
+        }
+#endif
+        // Text or raw-byte fallback still needs the hybrid asm route.
+        atomicOr(&env->has_real_asm, 1u);
+
+
         // 4. Evaluate all C operand expressions into dedicated stack temp slots (ZERO reg collisions!)
-        for (int i = 0; i < n_ops; i++) {
+        if (!direct) for (int i = 0; i < n_ops; i++) {
             AsmOp& op = ops[i];
             if (op.kind == 6 || op.is_reg_var || op.expr_s >= op.expr_e) continue;
             cur.pos = op.expr_s;
@@ -6741,9 +7374,9 @@ struct FuncCompilerT {
 
         // 5. Save any callee-saved registers used or clobbered by this asm block into [rbp - slot] (RSP untouched!)
         static const uint8_t CALLEE_R[5] = {RBX, R12, R13, R14, R15};
-        uint32_t touch_mask = used_regs | clobber_mask;
+
         int32_t csave_slot[5] = {0, 0, 0, 0, 0};
-        for (int r = 0; r < 5; r++) {
+        if (!direct) for (int r = 0; r < 5; r++) {
             if (touch_mask & (1u << CALLEE_R[r])) {
                 csave_slot[r] = alloc_stack(8, 8);
                 a.mov_mr64(RBP, csave_slot[r], CALLEE_R[r]);
@@ -6751,7 +7384,7 @@ struct FuncCompilerT {
         }
 
         // 6. Load input / read-write / mem_reg registers right before IR_INLINE_ASM!
-        for (int i = 0; i < n_ops; i++) {
+        if (!direct) for (int i = 0; i < n_ops; i++) {
             const AsmOp& op = ops[i];
             if (op.is_reg_var) continue;
             if (op.kind == 0) {
@@ -6884,6 +7517,7 @@ struct FuncCompilerT {
                 } else {
                     if (op.addr_space == 1) put_cstr("%gs:");
                     else if (op.addr_space == 2) put_cstr("%fs:");
+                    if (op.mem_disp) put_i64(op.mem_disp);
                     putc_i('('); put_reg(op.reg, 'q', 8, false); putc_i(')');
                 }
             } else if (op.kind == 2) {
@@ -6894,7 +7528,7 @@ struct FuncCompilerT {
                 put_sym_name(op.sym_id);
                 if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
                 else if (op.imm_val < 0) { put_i64(op.imm_val); }
-                if (mod != 'c' && mod != 'P' && mod != 'a') put_cstr("(%rip)");
+                if (mod != 'c' && mod != 'P' && (mod != 'a' || (env->compile_flags & CF_KBUILD_PIC))) put_cstr("(%rip)");
             } else if (op.kind == 3) {
                 int64_t v = (mod == 'n') ? -op.imm_val : op.imm_val;
                 if (mod != 'c' && mod != 'n' && mod != 'P' && mod != 'a') putc_i('$');
@@ -6904,6 +7538,7 @@ struct FuncCompilerT {
                 put_sym_name(op.sym_id);
                 if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
                 else if (op.imm_val < 0) { put_i64(op.imm_val); }
+                if (mod == 'a' && (env->compile_flags & CF_KBUILD_PIC)) put_cstr("(%rip)");
             } else if (op.kind == 7) {
                 if (mod != 'c' && mod != 'P' && mod != 'a') putc_i('$');
                 put_cstr("__gpucc_rodata");
@@ -7214,8 +7849,22 @@ struct FuncCompilerT {
                 for (uint32_t k = 0; k < ipos; k++) env->asm_text[aoff + k] = inst[k];
                 env->asm_text[aoff + ipos] = '\0';
                 a.inline_asm(aoff, ipos);
+#ifdef GPUCC_ARCH_D_ONLY
+                if ((env->compile_flags & CF_OPT_O2) && !a.overflow && a.pos) {
+                    if (ipos >= icap) straight = false;
+                    for (int i=0; i<n_ops; ++i) if (ops[i].addr_space) straight = false;
+                    a.ops[a.pos-1].aux = touch_mask | (straight ? O2_STRAIGHT_ASM : 0u);
+                }
+#endif
             }
         }
+
+#ifdef GPUCC_ARCH_D_ONLY
+        if (direct) {
+            finish_direct();
+            return;
+        }
+#endif
 
         // 8. Capture `=@cc*` flag outputs IMMEDIATELY (before any instruction can modify EFLAGS!)
         for (int i = 0; i < n_ops; i++) {
@@ -7260,6 +7909,7 @@ struct FuncCompilerT {
     __device__ __forceinline__ bool if_cond_maybe_const(uint32_t cs, uint32_t ce) const {
         peel_outer_parens(cs, ce);
         uint32_t n = ce - cs;
+        if (n==6 && __ldg(cur.vals+cs)==decl_fnv1a_cstr("__builtin_strcmp")) return true;
         if (n == 0) return false;
         if (n == 1) {
             uint8_t k0 = __ldg(cur.kinds + cs);
@@ -7332,6 +7982,147 @@ struct FuncCompilerT {
         }
         return true;
     }
+
+#ifdef GPUCC_ARCH_D_ONLY
+    __device__ __forceinline__ bool o2_switch(uint32_t tid) const {
+        return (env->compile_flags & CF_OPT_O2) && env->types[tid].size <= 8;
+    }
+
+    // Keep a GNU range as its two endpoints, not one entry per integer.
+    // Both bounds undergo the same conversion as an ordinary case label.
+    __device__ __forceinline__ void record_o2_case(SwitchFrame& sf, int64_t lo, int64_t hi) {
+        const TypeRec& t = env->types[sf.expr_tid];
+        if (t.size <= 4) {
+            lo = t.is_unsigned ? (int64_t)(uint32_t)lo : (int64_t)(int32_t)lo;
+            hi = t.is_unsigned ? (int64_t)(uint32_t)hi : (int64_t)(int32_t)hi;
+        }
+        if (t.is_unsigned ? (uint64_t)hi < (uint64_t)lo : hi < lo) return;
+        uint32_t count = lo == hi ? 1u : 2u;
+        if (num_cases + count > FC_MAX_CASES) { a.overflow = true; return; }
+        sc->cases[num_cases++] = {lo, a.pos, (uint8_t)(lo != hi)};
+        if (lo != hi) sc->cases[num_cases++] = {hi, a.pos, 0};
+        sf.case_count += count;
+    }
+
+    __device__ __noinline__ void gen_o2_switch_dispatch(const SwitchFrame& sf, uint32_t after_body) {
+        SwitchCaseRec* cases = sc->cases + sf.case_start;
+        uint32_t n = sf.case_count;
+        const TypeRec& t = env->types[sf.expr_tid];
+        const bool uns = t.is_unsigned;
+        const uint32_t miss = sf.default_pos < 0 ? after_body : (uint32_t)sf.default_pos;
+        auto cmp = [&](int64_t v) {
+            if (t.size <= 4) a.cmp_ri32(RAX, (int32_t)v);
+            else if (v == (int64_t)(int32_t)v) a.cmp_ri64(RAX, (int32_t)v);
+            else { a.mov_ri64(RCX, (uint64_t)v); a.cmp_rr64(RAX, RCX); }
+        };
+
+        // Sort only the dispatch keys. Body order (and hence fallthrough) is
+        // untouched. Non-overlapping ranges keep their endpoints adjacent.
+        auto less = [=](int64_t x, int64_t y) { return uns ? (uint64_t)x < (uint64_t)y : x < y; };
+        uint32_t i = 1;
+        while (i < n && !less(cases[i].val, cases[i - 1].val)) ++i;
+        if (i < n) {
+            for (uint32_t gap = n / 2; gap; gap /= 2) {
+                for (i = gap; i < n; ++i) {
+                    SwitchCaseRec entry = cases[i];
+                    uint32_t j = i;
+                    while (j >= gap && less(entry.val, cases[j - gap].val)) {
+                        cases[j] = cases[j - gap];
+                        j -= gap;
+                    }
+                    cases[j] = entry;
+                }
+            }
+        }
+
+        // Collapse runs of adjacent labels at the same body into ranges too.
+        uint32_t out = 0;
+        for (i = 0; i < n; ++i) {
+            SwitchCaseRec first = cases[i];
+            while (i + 1 < n && cases[i + 1].target_pos == first.target_pos &&
+                   (cases[i].range_start || (uint64_t)cases[i].val + 1 == (uint64_t)cases[i + 1].val)) ++i;
+            first.range_start = first.val != cases[i].val;
+            cases[out++] = first;
+            if (first.range_start) cases[out++] = cases[i];
+        }
+        n = out;
+
+        // Keep indirect branches out of kernel code (retpolines). Normalize
+        // the key modulo its promoted width, then reject holes and outliers
+        // without reading beyond the table. Every entry remains a CFG edge.
+        if (n>=10 && !is_kernel_model()) {
+            int64_t low=cases[0].val;
+            uint64_t span=(uint64_t)cases[n-1].val-(uint64_t)low;
+            if (span<=2u*n && span<=512 && (t.size<=4 || low==(int32_t)low)) {
+                if (t.size<=4) {
+                    if (low) a.sub_ri32(RAX,(int32_t)low);
+                    else a.mov_rr32(RAX,RAX);
+                    a.cmp_ri32(RAX,(int32_t)span);
+                } else {
+                    if (low) a.sub_ri64(RAX,(int32_t)low);
+                    a.cmp_ri64(RAX,(int32_t)span);
+                }
+                a.patch_branch(a.jcc_rel32(CC_A),miss);
+                unsigned entry=0;
+                for (unsigned index=0; index<=span; ++index) {
+                    unsigned target=miss;
+                    if (entry<n && (uint64_t)cases[entry].val-(uint64_t)low<=index) {
+                        unsigned end=entry+cases[entry].range_start;
+                        target=cases[entry].target_pos;
+                        if ((uint64_t)cases[end].val-(uint64_t)low==index) entry=end+1;
+                    }
+                    a.emit_ir(IR_CASE,index==span,0,target,index);
+                }
+                return;
+            }
+        }
+
+        // Depth-first emission: a split compares against the maximum of the
+        // left subtree. Defer only the right subtree, never split a range.
+        // With >4 endpoints, each child has at most floor(n/2)+1 entries.
+        struct Right { uint32_t branch; uint16_t lo, hi; } pending[10];
+        static_assert(FC_MAX_CASES <= 1024, "switch dispatch stack too small");
+        uint32_t depth = 0, lo = 0, hi = n;
+        for (;;) {
+            while (hi - lo > 4) {
+                uint32_t mid = (lo + hi) / 2;
+                if (cases[mid - 1].range_start) ++mid;
+                cmp(cases[mid - 1].val);
+                pending[depth++] = {a.jcc_rel32(uns ? CC_A : CC_G), (uint16_t)mid, (uint16_t)hi};
+                hi = mid;
+            }
+
+            // On entry the key is > cases[lo-1] and <= cases[hi-1],
+            // except at the two outer edges. A failed equality across a
+            // gap loses the lower bound; an explicit range test restores it.
+            bool lower_bound = lo != 0;
+            for (i = lo; i < hi; ++i) {
+                const SwitchCaseRec& first = cases[i];
+                lower_bound = lower_bound && (uint64_t)cases[i - 1].val + 1 == (uint64_t)first.val;
+                if (first.range_start) {
+                    if (!lower_bound) {
+                        cmp(first.val);
+                        a.patch_branch(a.jcc_rel32(uns ? CC_B : CC_L), miss);
+                        lower_bound = true;
+                    }
+                    ++i;
+                }
+                if (lower_bound && i + 1 == hi && hi < n) {
+                    a.patch_branch(a.jmp_rel32(), first.target_pos);
+                    break;
+                }
+                cmp(cases[i].val);
+                a.patch_branch(a.jcc_rel32(lower_bound ? (uns ? CC_BE : CC_LE) : CC_E), first.target_pos);
+            }
+            if (i == hi && (hi < n || sf.default_pos >= 0)) a.patch_branch(a.jmp_rel32(), miss);
+            if (!depth) break;
+            Right right = pending[--depth];
+            a.patch_branch(right.branch, a.pos);
+            lo = right.lo;
+            hi = right.hi;
+        }
+    }
+#endif
 
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
     __device__ __noinline__ void gen_stmt_switch(int depth) {
@@ -7420,8 +8211,16 @@ struct FuncCompilerT {
         cur.match(TK_RPAREN);
         uint32_t etid = ty_int_promote(*env, ty_decay(*env, ev.type_id));
         emit_cast(ev.type_id, etid);
-        int32_t slot = alloc_stack(8, 8);
-        a.mov_mr64(RBP, slot, RAX);
+        // The only edge into the serial dispatcher is j_disp itself, so
+        // RAX still holds the promoted key. Parallel skeletons use a slot.
+        int32_t slot = 0;
+#ifdef GPUCC_ARCH_D_ONLY
+        if (!o2_switch(etid))
+#endif
+        {
+            slot = alloc_stack(8, 8);
+            a.mov_mr64(RBP, slot, RAX);
+        }
 
         uint32_t j_disp = a.jmp_rel32();
         uint32_t b_start = num_breaks;
@@ -7496,21 +8295,27 @@ struct FuncCompilerT {
         a.patch_branch(j_disp, a.pos);
         if (switch_depth > 0) {
             SwitchFrame sf = sc->switches[--switch_depth];
-            a.mov_rm64(RAX, RBP, sf.expr_slot);
-            for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
-                const SwitchCaseRec& cr = sc->cases[i];
-                if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
-                    a.cmp_ri64(RAX, (int32_t)cr.val);
-                } else {
-                    a.mov_ri64(RCX, (uint64_t)cr.val);
-                    a.cmp_rr64(RAX, RCX);
+#ifdef GPUCC_ARCH_D_ONLY
+            if (o2_switch(sf.expr_tid)) gen_o2_switch_dispatch(sf, j_after_body);
+            else
+#endif
+            {
+                a.mov_rm64(RAX, RBP, sf.expr_slot);
+                for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
+                    const SwitchCaseRec& cr = sc->cases[i];
+                    if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
+                        a.cmp_ri64(RAX, (int32_t)cr.val);
+                    } else {
+                        a.mov_ri64(RCX, (uint64_t)cr.val);
+                        a.cmp_rr64(RAX, RCX);
+                    }
+                    uint32_t jm = a.jcc_rel32(CC_E);
+                    a.patch_branch(jm, cr.target_pos);
                 }
-                uint32_t jm = a.jcc_rel32(CC_E);
-                a.patch_branch(jm, cr.target_pos);
-            }
-            if (sf.default_pos >= 0) {
-                uint32_t jd = a.jmp_rel32();
-                a.patch_branch(jd, (uint32_t)sf.default_pos);
+                if (sf.default_pos >= 0) {
+                    uint32_t jd = a.jmp_rel32();
+                    a.patch_branch(jd, (uint32_t)sf.default_pos);
+                }
             }
             num_cases = sf.case_start;
         }
@@ -7668,13 +8473,20 @@ struct FuncCompilerT {
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
                         val_hi = parse_const_expr(cur, *env, 0);
-                        if (val_hi - val > 256) val_hi = val + 256;
                     }
                     cur.match(TK_COLON);
                     if (switch_depth > 0) {
-                        for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
-                            sc->cases[num_cases++] = {cv, a.pos, 0};
-                            sc->switches[switch_depth - 1].case_count++;
+#ifdef GPUCC_ARCH_D_ONLY
+                        SwitchFrame& sf = sc->switches[switch_depth - 1];
+                        if (o2_switch(sf.expr_tid)) record_o2_case(sf, val, val_hi);
+                        else
+#endif
+                        {
+                            if (val_hi - val > 256) val_hi = val + 256;
+                            for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
+                                sc->cases[num_cases++] = {cv, a.pos, 0};
+                                sc->switches[switch_depth - 1].case_count++;
+                            }
                         }
                     }
                     continue;
@@ -7826,8 +8638,37 @@ struct FuncCompilerT {
                     }
                 }
                 if (!fast_if) {
+#ifdef GPUCC_ARCH_D_ONLY
+                    uint32_t begin = a.pos;
+#endif
                     ExprVal cv = gen_expr(depth + 1);
                     cur.match(TK_RPAREN);
+#ifdef GPUCC_ARCH_D_ONLY
+                    bool truth;
+                    if ((env->compile_flags & CF_OPT_O2) && ty_is_int(env->types[cv.type_id]) &&
+                        a.constant_condition(begin, truth)) {
+                        uint32_t body = cur.pos;
+                        skip_dead_stmt(0);
+                        uint32_t after = cur.pos;
+                        bool has_else = cur.match(TK_ELSE);
+                        uint32_t other = cur.pos;
+                        if (has_else) skip_dead_stmt(0);
+                        uint32_t end = cur.pos;
+                        uint32_t ds = truth ? other : body, de = truth ? end : after;
+                        bool external = range_has_label(ds,de);
+                        for (uint32_t t=ds; t<de && !external; ++t)
+                            external = cur.kinds[t] == TK_CASE || cur.kinds[t] == TK_DEFAULT;
+                        if (!external) {
+                            a.pos = begin;
+                            cur.pos = truth ? body : other;
+                            if (truth || has_else) gen_stmt(depth + 1);
+                            else stmt_terminated = false;
+                            cur.pos = end;
+                            break;
+                        }
+                        cur.pos = body;
+                    }
+#endif
                     j_else = emit_branch_cond(ty_decay(*env, cv.type_id), true);
                 }
                 branch_depth++;
@@ -8062,10 +8903,19 @@ struct FuncCompilerT {
                         } else if (sret_rbp_off != 0) {
                             // Copy struct at [RAX] to hidden sret ptr at [rbp + sret_rbp_off] and return sret ptr in RAX!
                             a.mov_rm64(RDI, RBP, sret_rbp_off);
-                            a.mov_rr64(RSI, RAX);
-                            a.mov_ri64(RCX, env->types[ret_tid].size);
-                            a.rep_movsb();
-                            a.mov_rm64(RAX, RBP, sret_rbp_off);
+#ifdef GPUCC_ARCH_D_ONLY
+                            const TypeRec& rt=env->types[ret_tid];
+                            if ((env->compile_flags & CF_OPT_O2) && !rt.addr_space && rt.size<=O2_COPY_MAX) {
+                                emit_small_copy(RDI, 0, RAX, 0, rt.size);
+                                a.mov_rr64(RAX, RDI);
+                            } else
+#endif
+                            {
+                                a.mov_rr64(RSI, RAX);
+                                a.mov_ri64(RCX, env->types[ret_tid].size);
+                                a.rep_movsb();
+                                a.mov_rm64(RAX, RBP, sret_rbp_off);
+                            }
                         } else {
                             SysvClass rc = classify_sysv_agg(*env, ret_tid);
                             a.mov_rr64(R10, RAX);
@@ -8135,8 +8985,9 @@ struct FuncCompilerT {
     __device__ __noinline__ void compile_function() {
         const TypeRec& ft = env->types[func_type_id];
         ret_tid = ft.base;
-        frame_used = 0;
-        max_frame_used = 0;
+        // The canary goes between the saved frame pointer and all addressable locals.
+        frame_used = (env->compile_flags & CF_STACK_GUARD) ? 8 : 0;
+        max_frame_used = frame_used;
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0;
         switch_depth = loop_depth = num_labels = num_gotos = num_rets = 0;
         sret_rbp_off = rsa_rbp_off = 0;
@@ -8182,6 +9033,14 @@ struct FuncCompilerT {
         for (uint32_t c = 0; c <= sym_cache_mask; c++) sym_cache_ptr[c].epoch = 0;
 #endif
 
+#ifdef GPUCC_ARCH_D_ONLY
+        has_copy_result = false;
+        // Reserve at least 2 KiB of the optimizer's 8 KiB slot window for
+        // inlined callees. Large switch bodies need more distinct locals.
+        scope_frame_limit=0;
+        if ((env->compile_flags & (CF_OPT_O2|CF_KERNEL_MODEL))==CF_OPT_O2)
+            scope_frame_limit=cur.end>cur.pos+4096 ? 6144u : 2048u;
+#endif
         // Prologue: push rbp; mov rbp, rsp; sub rsp, <imm32 patched at end>
         a.push(RBP);
         a.mov_rr64(RBP, RSP);
@@ -8297,6 +9156,7 @@ struct FuncCompilerT {
         a.patch32(frame_imm_at, aligned_frame);
 
 #ifdef GPUCC_ARCH_D_ONLY
+        if (has_copy_result && !a.overflow) discard_dead_frame_addresses();
         // Persist const_memo_epoch back to scratch (may have incremented during function!)
         sc->memo_epoch = const_memo_epoch;
         // Restore local_hash[] to all -1 in O(num_locals) (~2-4 writes instead of 256!)

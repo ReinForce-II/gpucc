@@ -13,6 +13,15 @@ enum X64Reg : uint8_t {
     R12 = 12, R13 = 13, R14 = 14, R15 = 15
 };
 
+// The sub-opcode byte of a final IR_XMEM normally holds an IrOpcode.
+// Narrow compares and memory immediates have no standalone IR spelling.
+// Their immediate, when present, occupies the high half of imm (low=disp).
+enum XMemOp : uint8_t {
+    XM_CMP8 = 0xe0, XM_CMP16, XM_CMPI8, XM_CMPI16, XM_CMPI32, XM_CMPI64,
+    XM_TEST8, XM_TEST16, XM_TEST32, XM_TEST64,
+    XM_STORE8, XM_STORE16, XM_STORE32, XM_STORE64
+};
+
 enum X64Xmm : uint8_t {
     XMM0 = 0, XMM1 = 1, XMM2 = 2, XMM3 = 3,
     XMM4 = 4, XMM5 = 5, XMM6 = 6, XMM7 = 7,
@@ -71,7 +80,7 @@ struct X64Asm {
     uint32_t  max_relocs;
     bool      overflow;
 
-    __device__ __forceinline__ void emit8(uint8_t b) {
+    __host__ __device__ __forceinline__ void emit8(uint8_t b) {
         if (pos < cap) buf[pos] = b;
         else overflow = true;
         pos++;
@@ -80,11 +89,11 @@ struct X64Asm {
         if (seg == 1) emit8(0x65);
         else if (seg == 2) emit8(0x64);
     }
-    __device__ __forceinline__ void emit16(uint16_t v) {
+    __host__ __device__ __forceinline__ void emit16(uint16_t v) {
         emit8((uint8_t)(v & 0xFF));
         emit8((uint8_t)((v >> 8) & 0xFF));
     }
-    __device__ __forceinline__ void emit32(uint32_t v) {
+    __host__ __device__ __forceinline__ void emit32(uint32_t v) {
         emit8((uint8_t)(v & 0xFF));
         emit8((uint8_t)((v >> 8) & 0xFF));
         emit8((uint8_t)((v >> 16) & 0xFF));
@@ -113,41 +122,36 @@ struct X64Asm {
         num_relocs++;
     }
 
-    __device__ __forceinline__ void rex(bool w, uint8_t r, uint8_t x, uint8_t b) {
+    __host__ __device__ __forceinline__ void rex(bool w, uint8_t r, uint8_t x, uint8_t b) {
         uint8_t v = 0x40 | (w ? 8 : 0) | ((r >> 3) << 2) | ((x >> 3) << 1) | (b >> 3);
         if (v != 0x40) emit8(v);
     }
-    __device__ __forceinline__ void rex_force(bool w, uint8_t r, uint8_t x, uint8_t b) {
+    __host__ __device__ __forceinline__ void rex_force(bool w, uint8_t r, uint8_t x, uint8_t b) {
         uint8_t v = 0x40 | (w ? 8 : 0) | ((r >> 3) << 2) | ((x >> 3) << 1) | (b >> 3);
         emit8(v);
     }
-    __device__ __forceinline__ void modrm(uint8_t mod, uint8_t reg, uint8_t rm) {
+    __host__ __device__ __forceinline__ void modrm(uint8_t mod, uint8_t reg, uint8_t rm) {
         emit8((uint8_t)((mod << 6) | ((reg & 7) << 3) | (rm & 7)));
     }
-    __device__ __forceinline__ void sib(uint8_t scale, uint8_t idx, uint8_t base) {
+    __host__ __device__ __forceinline__ void sib(uint8_t scale, uint8_t idx, uint8_t base) {
         emit8((uint8_t)((scale << 6) | ((idx & 7) << 3) | (base & 7)));
     }
 
-    // Emit ModR/M (+ SIB if RSP/R12) + disp for [base + disp]
-    __device__ __forceinline__ void emit_mem_disp(uint8_t reg_field, uint8_t base, int32_t disp) {
-        uint8_t b3 = base & 7;
-        if (disp == 0 && b3 != 5) { // RBP/R13 require disp8=0
-            modrm(0, reg_field, base);
-            if (b3 == 4) sib(0, 4, base);
-        } else if (disp >= -128 && disp <= 127) {
-            modrm(1, reg_field, base);
-            if (b3 == 4) sib(0, 4, base);
-            emit8((uint8_t)(int8_t)disp);
-        } else {
-            modrm(2, reg_field, base);
-            if (b3 == 4) sib(0, 4, base);
-            emit32((uint32_t)disp);
-        }
+    // RSP as the SIB index means no index (R12 uses the same low bits with REX.X).
+    __host__ __device__ __forceinline__ void emit_mem_disp(uint8_t reg_field, uint8_t base, int32_t disp,
+                                                            uint8_t index = RSP, uint8_t scale = 0) {
+        bool has_sib = index != RSP || (base & 7) == 4;
+        // Mod 00 with RBP/R13 would drop the base, so use a zero disp8 instead.
+        uint8_t mod = (disp == 0 && (base & 7) != 5) ? 0 : (disp >= -128 && disp <= 127 ? 1 : 2);
+        modrm(mod, reg_field, has_sib ? 4 : base);
+        if (has_sib) sib(scale, index, base);
+        if (mod == 1) emit8((uint8_t)disp);
+        if (mod == 2) emit32((uint32_t)disp);
     }
 
     // ---- Basic control / stack ----
     __device__ __forceinline__ void nop() { emit8(0x90); }
-    __device__ __forceinline__ void ud2() { emit8(0x0F); emit8(0x0B); }
+    __host__ __device__ __forceinline__ void ud2() { emit8(0x0F); emit8(0x0B); }
     __device__ __forceinline__ void asm_barrier() {}
     __device__ __forceinline__ void inline_asm(uint32_t, uint32_t) {}
     __device__ __forceinline__ void clabel(uint32_t, uint32_t, uint32_t = 0) {}
@@ -262,18 +266,18 @@ struct X64Asm {
     }
 
     // ---- Integer ALU (64-bit & 32-bit) ----
-    __device__ __forceinline__ void alu_rr64(uint8_t op, uint8_t dst, uint8_t src) {
+    __host__ __device__ __forceinline__ void alu_rr64(uint8_t op, uint8_t dst, uint8_t src) {
         rex(true, src, 0, dst); emit8(op); modrm(3, src, dst);
     }
-    __device__ __forceinline__ void alu_rr32(uint8_t op, uint8_t dst, uint8_t src) {
+    __host__ __device__ __forceinline__ void alu_rr32(uint8_t op, uint8_t dst, uint8_t src) {
         rex(false, src, 0, dst); emit8(op); modrm(3, src, dst);
     }
-    __device__ __forceinline__ void alu_ri64(uint8_t ext, uint8_t dst, int32_t imm) {
+    __host__ __device__ __forceinline__ void alu_ri64(uint8_t ext, uint8_t dst, int32_t imm) {
         rex(true, 0, 0, dst);
         if (imm >= -128 && imm <= 127) { emit8(0x83); modrm(3, ext, dst); emit8((uint8_t)(int8_t)imm); }
         else { emit8(0x81); modrm(3, ext, dst); emit32((uint32_t)imm); }
     }
-    __device__ __forceinline__ void alu_ri32(uint8_t ext, uint8_t dst, int32_t imm) {
+    __host__ __device__ __forceinline__ void alu_ri32(uint8_t ext, uint8_t dst, int32_t imm) {
         rex(false, 0, 0, dst);
         if (imm >= -128 && imm <= 127) { emit8(0x83); modrm(3, ext, dst); emit8((uint8_t)(int8_t)imm); }
         else { emit8(0x81); modrm(3, ext, dst); emit32((uint32_t)imm); }
@@ -335,8 +339,8 @@ struct X64Asm {
     // Shifts by CL or imm8
     __device__ __forceinline__ void shift_cl64(uint8_t ext, uint8_t d) { rex(true, 0, 0, d); emit8(0xD3); modrm(3, ext, d); }
     __device__ __forceinline__ void shift_cl32(uint8_t ext, uint8_t d) { rex(false, 0, 0, d); emit8(0xD3); modrm(3, ext, d); }
-    __device__ __forceinline__ void shift_i64(uint8_t ext, uint8_t d, uint8_t imm) { rex(true, 0, 0, d); emit8(0xC1); modrm(3, ext, d); emit8(imm); }
-    __device__ __forceinline__ void shift_i32(uint8_t ext, uint8_t d, uint8_t imm) { rex(false, 0, 0, d); emit8(0xC1); modrm(3, ext, d); emit8(imm); }
+    __host__ __device__ __forceinline__ void shift_i64(uint8_t ext, uint8_t d, uint8_t imm) { rex(true, 0, 0, d); emit8(0xC1); modrm(3, ext, d); emit8(imm); }
+    __host__ __device__ __forceinline__ void shift_i32(uint8_t ext, uint8_t d, uint8_t imm) { rex(false, 0, 0, d); emit8(0xC1); modrm(3, ext, d); emit8(imm); }
     __device__ __forceinline__ void shl_cl64(uint8_t d) { shift_cl64(4, d); }
     __device__ __forceinline__ void shr_cl64(uint8_t d) { shift_cl64(5, d); }
     __device__ __forceinline__ void sar_cl64(uint8_t d) { shift_cl64(7, d); }
@@ -346,6 +350,140 @@ struct X64Asm {
     __device__ __forceinline__ void shl_i64(uint8_t d, uint8_t i) { shift_i64(4, d, i); }
     __device__ __forceinline__ void shr_i64(uint8_t d, uint8_t i) { shift_i64(5, d, i); }
     __device__ __forceinline__ void sar_i64(uint8_t d, uint8_t i) { shift_i64(7, d, i); }
+
+    // Shared by GPU lowering and the host assemblers. Opcode and Op are dependent
+    // because gpu_ir.cuh defines IrOpcode and IrOp after including this encoder.
+    template <typename Opcode, typename Op>
+    __host__ __device__ __forceinline__ void emit_extended_ir(const Op& o) {
+        int32_t d = (int32_t)o.imm;
+        switch (o.op) {
+            case Opcode::IR_ADC_RR64: alu_rr64(0x11, o.r1, o.r2); return;
+            case Opcode::IR_ADC_RR32: alu_rr32(0x11, o.r1, o.r2); return;
+            case Opcode::IR_ADC_RI64: alu_ri64(2, o.r1, d); return;
+            case Opcode::IR_ADC_RI32: alu_ri32(2, o.r1, d); return;
+            case Opcode::IR_TEST_RI32: case Opcode::IR_TEST_RI64: {
+                // Only ZF is observed. A low-byte mask needs no imm32.
+                bool byte=(uint32_t)d<=255;
+                if (byte && o.r1>=4) rex_force(false,0,0,o.r1);
+                else rex(o.op==Opcode::IR_TEST_RI64 && !byte,0,0,o.r1);
+                if (o.r1==RAX) emit8(byte ? 0xA8 : 0xA9);
+                else { emit8(byte ? 0xF6 : 0xF7); modrm(3,0,o.r1); }
+                if (byte) emit8((uint8_t)d); else emit32((uint32_t)d);
+                return;
+            }
+            case Opcode::IR_SHL_I32: shift_i32(4, o.r1, o.r2); return;
+            case Opcode::IR_SHR_I32: shift_i32(5, o.r1, o.r2); return;
+            case Opcode::IR_SAR_I32: shift_i32(7, o.r1, o.r2); return;
+            case Opcode::IR_ROL_I64:  shift_i64(0, o.r1, o.r2); return;
+            case Opcode::IR_CMOV64: case Opcode::IR_CMOV32:
+                rex(o.op == Opcode::IR_CMOV64, o.r1, 0, o.r2);
+                emit8(0x0F); emit8(0x40 | (o.aux & 15)); modrm(3, o.r1, o.r2);
+                return;
+            case Opcode::IR_TZCNT32: case Opcode::IR_TZCNT64:
+            case Opcode::IR_LZCNT32: case Opcode::IR_LZCNT64:
+                emit8(0xF3);
+                rex(o.op == Opcode::IR_TZCNT64 || o.op == Opcode::IR_LZCNT64, o.r1, 0, o.r2);
+                emit8(0x0F); emit8(o.op == Opcode::IR_TZCNT32 || o.op == Opcode::IR_TZCNT64 ? 0xBC : 0xBD);
+                modrm(3, o.r1, o.r2); return;
+            case Opcode::IR_MOVDQU_XM: case Opcode::IR_MOVDQU_MX: {
+                bool read=o.op==Opcode::IR_MOVDQU_XM;
+                uint8_t x=read ? o.r1 : o.r2, base=read ? o.r2 : o.r1;
+                emit8(0xf3); rex(false,x,0,base); emit8(0x0f); emit8(read ? 0x6f : 0x7f);
+                emit_mem_disp(x,base,d); return;
+            }
+            case Opcode::IR_PSHUFLW: case Opcode::IR_PSHUFD:
+                sse_rr(o.op==Opcode::IR_PSHUFLW ? 0xf2 : 0x66,0x70,o.r1,o.r2);
+                emit8((uint8_t)d); return;
+            case Opcode::IR_PSUBUSW: sse_rr(0x66,0xd9,o.r1,o.r2); return;
+            case Opcode::IR_PSADBW: sse_rr(0x66,0xf6,o.r1,o.r2); return;
+            case Opcode::IR_PMADDWD: sse_rr(0x66,0xf5,o.r1,o.r2); return;
+            case Opcode::IR_PUNPCKLBW: sse_rr(0x66,0x60,o.r1,o.r2); return;
+            case Opcode::IR_PUNPCKHBW: sse_rr(0x66,0x68,o.r1,o.r2); return;
+            case Opcode::IR_PADDW: sse_rr(0x66,0xfd,o.r1,o.r2); return;
+            case Opcode::IR_PADDD: sse_rr(0x66,0xfe,o.r1,o.r2); return;
+            case Opcode::IR_PADDQ: sse_rr(0x66,0xd4,o.r1,o.r2); return;
+            case Opcode::IR_SIMD_RR: case Opcode::IR_SIMD_MEM: {
+                uint8_t prefix=(uint8_t)(o.aux>>8), opcode=(uint8_t)o.aux;
+                if (o.op==Opcode::IR_SIMD_RR) {
+                    sse_rr(prefix,opcode,o.r1,o.r2);
+                    if (opcode==0x70 || opcode==0xc6) emit8((uint8_t)d);
+                } else {
+                    unsigned tag=(o.aux>>16)&31;
+                    uint8_t index=tag ? tag-1 : RSP;
+                    if (prefix) emit8(prefix);
+                    rex(false,o.r1,index,o.r2); emit8(0x0f); emit8(opcode);
+                    emit_mem_disp(o.r1,o.r2,d,index,(o.aux>>21)&3);
+                }
+                return;
+            }
+            case Opcode::IR_XMEM: break;
+            default: ud2(); return;
+        }
+
+        uint8_t tag = (o.aux >> 8) & 31;
+        uint8_t index = tag ? tag - 1 : RSP;
+        uint8_t scale = tag ? (o.aux >> 13) & 3 : 0;
+        uint8_t sub = (uint8_t)o.aux;
+        if (sub >= XM_CMPI8 && sub <= XM_STORE64) {
+            bool compare = sub < XM_TEST8, test = !compare && sub < XM_STORE8;
+            uint8_t width = sub - (compare ? XM_CMPI8 : test ? XM_TEST8 : XM_STORE8);
+            int32_t value = (int32_t)(o.imm >> 32);
+            bool short_imm = compare && width && value == (int8_t)value;
+            if (width == 1) emit8(0x66);
+            rex(width == 3, 0, index, o.r2);
+            if (test) emit8(width ? 0xF7 : 0xF6);
+            else if (compare) emit8(!width ? 0x80 : short_imm ? 0x83 : 0x81);
+            else emit8(width ? 0xC7 : 0xC6);
+            emit_mem_disp(compare ? 7 : 0, o.r2, d, index, scale);
+            if (!width || short_imm) emit8((uint8_t)value);
+            else if (width == 1) emit16((uint16_t)value);
+            else emit32((uint32_t)value);
+            return;
+        }
+
+        // XMEM always places the data register in ModR/M.reg, even on stores.
+        // For ALU ops use the reg <- r/m direction (including CMP reg - mem).
+        bool wide;
+        uint16_t opcode;
+        switch ((uint8_t)o.aux) {
+            case Opcode::IR_LEA:        wide = true;  opcode = 0x8D; break;
+            case Opcode::IR_MOV_RM64:   wide = true;  opcode = 0x8B; break;
+            case Opcode::IR_MOV_RM32:   wide = false; opcode = 0x8B; break;
+            case Opcode::IR_MOV_MR64:   wide = true;  opcode = 0x89; break;
+            case Opcode::IR_MOV_MR32:   wide = false; opcode = 0x89; break;
+            case Opcode::IR_MOV_MR16:   emit8(0x66); wide = false; opcode = 0x89; break;
+            case Opcode::IR_MOV_MR8:    wide = false; opcode = 0x88; break;
+            case Opcode::IR_MOVSXD_RM:  wide = true;  opcode = 0x63; break;
+            case Opcode::IR_MOVSX_RM8:  wide = true;  opcode = 0x0FBE; break;
+            case Opcode::IR_MOVSX_RM16: wide = true;  opcode = 0x0FBF; break;
+            case Opcode::IR_MOVZX_RM8:  wide = false; opcode = 0x0FB6; break;
+            case Opcode::IR_MOVZX_RM16: wide = false; opcode = 0x0FB7; break;
+            case Opcode::IR_ADD_RR64:   wide = true;  opcode = 0x03; break;
+            case Opcode::IR_ADD_RR32:   wide = false; opcode = 0x03; break;
+            case Opcode::IR_ADC_RR64:   wide = true;  opcode = 0x13; break;
+            case Opcode::IR_ADC_RR32:   wide = false; opcode = 0x13; break;
+            case Opcode::IR_SUB_RR64:   wide = true;  opcode = 0x2B; break;
+            case Opcode::IR_SUB_RR32:   wide = false; opcode = 0x2B; break;
+            case Opcode::IR_AND_RR64:   wide = true;  opcode = 0x23; break;
+            case Opcode::IR_AND_RR32:   wide = false; opcode = 0x23; break;
+            case Opcode::IR_OR_RR64:    wide = true;  opcode = 0x0B; break;
+            case Opcode::IR_OR_RR32:    wide = false; opcode = 0x0B; break;
+            case Opcode::IR_XOR_RR64:   wide = true;  opcode = 0x33; break;
+            case Opcode::IR_XOR_RR32:   wide = false; opcode = 0x33; break;
+            case Opcode::IR_CMP_RR64:   wide = true;  opcode = 0x3B; break;
+            case Opcode::IR_CMP_RR32:   wide = false; opcode = 0x3B; break;
+            case Opcode::IR_IMUL_RR64:  wide = true;  opcode = 0x0FAF; break;
+            case Opcode::IR_IMUL_RR32:  wide = false; opcode = 0x0FAF; break;
+            case XM_CMP8:               wide = false; opcode = 0x3A; break;
+            case XM_CMP16: emit8(0x66); wide = false; opcode = 0x3B; break;
+            default: ud2(); return;
+        }
+        if ((sub == XM_CMP8 || sub == Opcode::IR_MOV_MR8) && o.r1 >= 4) rex_force(false, o.r1, index, o.r2);
+        else rex(wide, o.r1, index, o.r2);
+        if (opcode > 0xFF) emit8((uint8_t)(opcode >> 8));
+        emit8((uint8_t)opcode);
+        emit_mem_disp(o.r1, o.r2, d, index, scale);
+    }
 
     // SetCC + zero extend to RAX/dst
     __device__ __forceinline__ void setcc(uint8_t cc, uint8_t dst) {
@@ -366,8 +504,8 @@ struct X64Asm {
         int32_t rel = (int32_t)target_pos - (int32_t)(disp_at + 4);
         patch32(disp_at, (uint32_t)rel);
     }
-    __device__ __forceinline__ void call_sym(uint32_t sym_id) {
-        emit8(0xE8);
+    __device__ __forceinline__ void call_sym(uint32_t sym_id, bool tail=false) {
+        emit8(tail ? 0xE9 : 0xE8);
         add_reloc(pos, sym_id, -4, R_X86_64_PLT32, REL_SYM);
         emit32(0);
     }
@@ -390,7 +528,7 @@ struct X64Asm {
     __device__ __forceinline__ void popcnt64(uint8_t d, uint8_t s) { emit8(0xF3); rex(true,  d, 0, s); emit8(0x0F); emit8(0xB8); modrm(3, d, s); }
 
     // ---- SSE2 Scalar Floating Point (float = 0xF3, double = 0xF2) ----
-    __device__ __forceinline__ void sse_rr(uint8_t pfx, uint8_t op, uint8_t dst, uint8_t src) {
+    __host__ __device__ __forceinline__ void sse_rr(uint8_t pfx, uint8_t op, uint8_t dst, uint8_t src) {
         if (pfx) emit8(pfx);
         rex(false, dst, 0, src); emit8(0x0F); emit8(op); modrm(3, dst, src);
     }

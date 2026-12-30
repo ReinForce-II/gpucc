@@ -154,6 +154,7 @@ struct SymRec {
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  no_return;     // _Noreturn or GNU noreturn on any declaration
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
@@ -162,6 +163,15 @@ struct SymRec {
     uint32_t alias_len;
     uint32_t body_start;    // token range for small `static inline` asm helpers
     uint32_t body_end;
+    uint8_t  no_inline;     // sticky across declarations (noinline / noclone)
+    uint8_t  keep_out_of_line; // used or explicit section on a prototype
+    uint8_t  plain_integer; // typedef chain contains no volatile/atomic qualification
+    uint8_t  literal_data;  // internal const integer(s), no symbolic initializer
+    uint8_t  no_stack_protector;
+    uint8_t  no_cf_check;
+    uint8_t  readonly_record;  // initialized, const-qualified record or array thereof
+    uint8_t  diagnostic_depth; // 1 for attribute(error), then depth of inline wrappers
+    uint32_t flex_bytes;       // storage past sizeof for an initialized flexible array
 };
 
 // ============================================================
@@ -255,6 +265,8 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
+    uint8_t         plain_memory; // no observable volatile/atomic qualification in TU or PCH
+    uint32_t        qualified_name; // fingerprint of one unused qualified scalar typedef, or zero
 };
 
 // ============================================================

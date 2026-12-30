@@ -62,7 +62,21 @@ enum CompileFlags : uint32_t {
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_OPT_O2        = 1u << 3, // Arch D: optimize generated code for speed
+    CF_KBUILD        = 1u << 4, // Arch D, one GAS unit including top-level assembly
+    CF_IBT           = 1u << 5,
+    CF_RETHUNK       = 1u << 6,
+    CF_RETPOLINE     = 1u << 7,
+    CF_CS_PREFIX     = 1u << 8,
+    CF_PAD16         = 1u << 9,
+    CF_STACK_GUARD   = 1u << 10,
+    CF_INIT_ZERO     = 1u << 11,
+    CF_KBUILD_PIC    = 1u << 12, // hidden symbols in position-independent startup code
 };
+
+// IR_INLINE_ASM aux: proven straight-line template and low 16 GP touch bits.
+constexpr uint32_t O2_STRAIGHT_ASM = 1u << 31;
+constexpr uint32_t O2_CALLEE_REGS = (1u << 3) | 0xf000u; // RBX, R12..R15
 
 // ============================================================
 // Device utility functions

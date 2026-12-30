@@ -872,7 +872,7 @@ static __global__ void k_elf_emit_tus(
                 }
                 uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
                 uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
-                                  ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
+                                  ? (uint64_t)__ldg(&env.types[s.type_id].size) + s.flex_bytes : 0ULL;
 
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
             }

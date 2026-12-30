@@ -119,6 +119,9 @@ struct CompiledObjResult {
     // ensure_pinned_ready invoked right before D2H to join & populate pinned_buf/pinned_cap!
     std::function<void()> start_bg_pin;
     std::function<void(uint8_t*& pinned_buf, size_t& pinned_cap)> ensure_pinned_ready;
+    // Full-GAS-only waves can be drained independently by the daemon.
+    // On failure return false and put the per-TU diagnostic in the string.
+    std::function<bool(uint32_t, std::string&)> serialize_gas;
     // Optional wave-overlapped async finalizer (runs hybrid in-process + Mini-GAS + ELF64 merge + disk/archive write!)
     std::function<bool(const OutputSink&, bool /*append_archive*/)> async_finalize_and_write;
 };
@@ -159,6 +162,10 @@ void gpu_run_frontend(
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id = nullptr);
+
+// A sequence of already preprocessed, newline-terminated TUs separated by NULs.
+void gpu_run_preprocessed(const char* host_src, uint32_t size, TuDesc* d_tus, uint32_t num_tus,
+                          TokenStreamSoA& ts, CompileProfile& prof);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
@@ -208,4 +215,5 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint32_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id = nullptr,
+    const char* borrowed_pp = nullptr);

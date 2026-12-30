@@ -1789,9 +1789,10 @@ struct HostVfsBuilder {
                   "#define __GNUC_MINOR__ 3\n"
                   "#define __GNUC_PATCHLEVEL__ 0\n"
                   "#define __GNUC_STDC_INLINE__ 1\n"
-                  "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
-                  "#define __NO_INLINE__ 1\n";
+                  "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n";
+            if (!(compile_flags & CF_OPT_O2)) pd += "#define __NO_INLINE__ 1\n";
         }
+        if (compile_flags & CF_OPT_O2) pd += "#define __OPTIMIZE__ 1\n";
         for (auto& def : cli_defines) {
             auto eq = def.find('=');
             pd += "#define ";

@@ -8,81 +8,7 @@
 // + Parallel x86-64 Lowering Kernel
 // ============================================================
 
-enum IrOpcode : uint8_t {
-    IR_NOP = 0,
-    IR_UD2,
-    IR_RET,
-    IR_LEAVE,
-    IR_PUSH,
-    IR_POP,
-    IR_MOV_RR64,
-    IR_MOV_RR32,
-    IR_MOV_RI64,
-    IR_MOV_RI32,
-    IR_MOV_RM64,
-    IR_MOV_RM32,
-    IR_MOVSXD_RM,
-    IR_MOVSX_RM8,
-    IR_MOVZX_RM8,
-    IR_MOVSX_RM16,
-    IR_MOVZX_RM16,
-    IR_MOV_MR64,
-    IR_MOV_MR32,
-    IR_MOV_MR16,
-    IR_MOV_MR8,
-    IR_MOVSX_RR8,
-    IR_MOVZX_RR8,
-    IR_MOVSX_RR16,
-    IR_MOVZX_RR16,
-    IR_MOVSXD_RR,
-    IR_LEA,
-    IR_LEA_RIP_RELOC,
-    IR_MOV_RIP_GOT,
-    IR_MOV_SYM_32S,
-    IR_ADD_RR64, IR_SUB_RR64, IR_AND_RR64, IR_OR_RR64, IR_XOR_RR64, IR_CMP_RR64, IR_TEST_RR64,
-    IR_ADD_RR32, IR_SUB_RR32, IR_AND_RR32, IR_OR_RR32, IR_XOR_RR32, IR_CMP_RR32, IR_TEST_RR32,
-    IR_ADD_RI64, IR_OR_RI64,  IR_AND_RI64, IR_SUB_RI64, IR_XOR_RI64, IR_CMP_RI64,
-    IR_ADD_RI32, IR_OR_RI32,  IR_AND_RI32, IR_SUB_RI32, IR_XOR_RI32, IR_CMP_RI32,
-    IR_IMUL_RR64, IR_IMUL_RR32, IR_IMUL_RRI64,
-    IR_CQO, IR_CDQ, IR_IDIV64, IR_DIV64, IR_MUL64, IR_IDIV32, IR_DIV32,
-    IR_NEG64, IR_NOT64, IR_NEG32, IR_NOT32,
-    IR_SHL_CL64, IR_SHR_CL64, IR_SAR_CL64,
-    IR_SHL_CL32, IR_SHR_CL32, IR_SAR_CL32,
-    IR_SHL_I64,  IR_SHR_I64,  IR_SAR_I64,
-    IR_SETCC,
-    IR_JMP,          // target_ir_idx in imm
-    IR_JCC,          // r1 = cc, target_ir_idx in imm
-    IR_CALL_SYM,     // imm = sym_id
-    IR_CALL_R64,     // r1 = reg
-    IR_REP_MOVSB,
-    IR_REP_STOSB,
-    IR_BSWAP32, IR_BSWAP64, IR_BSR32, IR_BSR64, IR_BSF32, IR_BSF64, IR_POPCNT32, IR_POPCNT64,
-    // SSE2 scalar FP
-    IR_MOVSD_RR, IR_MOVSS_RR,
-    IR_MOVSD_XM, IR_MOVSD_MX, IR_MOVSS_XM, IR_MOVSS_MX,
-    IR_MOVQ_XR,  IR_MOVQ_RX,  IR_MOVD_XR,  IR_MOVD_RX,
-    IR_ADDSD, IR_SUBSD, IR_MULSD, IR_DIVSD,
-    IR_ADDSS, IR_SUBSS, IR_MULSS, IR_DIVSS,
-    IR_UCOMISD, IR_UCOMISS, IR_PXOR_XX,
-    IR_CVTSS2SD, IR_CVTSD2SS,
-    IR_CVTSI2SD64, IR_CVTSI2SS64, IR_CVTTSD2SI64, IR_CVTTSS2SI64,
-    // Frame placeholder (patched with aligned frame size!)
-    IR_PROLOGUE_SUB_RSP,
-    // Inline assembly & symbolic C labels for asm goto
-    IR_ASM_BARRIER,
-    IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
-    IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
-    IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
-};
-
-struct alignas(16) IrOp {
-    uint8_t  op;
-    uint8_t  r1;      // dst / base / cc / tkind
-    uint8_t  r2;      // src / aux
-    uint8_t  flags;   // bit 0 = is_branch_target
-    uint32_t aux;     // addend or secondary field
-    uint64_t imm;     // imm64, disp32, target IR idx, or sym_id
-};
+#include "gpu_ir_defs.cuh"
 
 // ============================================================
 // X64IrRec: Drop-in IR Recorder matching X64Asm's API for Kernel D1
@@ -120,6 +46,7 @@ struct X64IrRec {
     __device__ __forceinline__ void patch32(uint32_t at, uint32_t v) {
         if (at < cap) ops[at].imm = v;
     }
+    __device__ bool constant_condition(uint32_t begin, bool& value) const;
     __device__ __forceinline__ bool try_get_single_imm(uint32_t start_pos, int64_t& out_val) const {
         if (!overflow && pos == start_pos + 1u && start_pos < cap) {
             const IrOp& o = ops[start_pos];
@@ -307,12 +234,6 @@ struct X64IrRec {
 // ============================================================
 // Kernel D2: GPU Peephole Optimizer + Compare-Branch Fusion + Hot-Local Register Allocation!
 // ============================================================
-struct IrFuncMeta {
-    uint32_t ir_off;
-    uint32_t ir_len;
-    uint8_t  used_callee_mask; // bit 0=RBX, 1=R12, 2=R13, 3=R14, 4=R15
-    int32_t  callee_save_base; // negative rbp offset where callee-saved regs are stored
-};
 
 __device__ __forceinline__ bool ir_is_load_local(uint8_t op) {
     return op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM;
@@ -357,7 +278,8 @@ __device__ inline void opt_regalloc_warp(
     const char* __restrict__ d_src,
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
-    OptTraceRec* __restrict__ d_opt_tr = nullptr)
+    OptTraceRec* __restrict__ d_opt_tr = nullptr,
+    const uint32_t* o2_status = nullptr)
 {
     if (d_jobs[jid].func_flags & 512u) return; // FJ_ICF_DUP: canonical representative optimizes shared IR!
     uint64_t t_all = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
@@ -365,6 +287,7 @@ __device__ inline void opt_regalloc_warp(
     uint32_t n = fm.ir_len;
     if (n < 4) return;
     IrOp* ops = d_ir_arena + fm.ir_off;
+    if (o2_status && (d_jobs[jid].error_code || o2_status[jid])) return;
 
     uint64_t t_s0 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
     // Clear SMEM tables cooperatively (4 stores/lane for ht, 2 stores/lane for loop_bits)
@@ -387,31 +310,42 @@ __device__ inline void opt_regalloc_warp(
     const uint64_t H_SETJMP    = cexpr_fnv("setjmp");
     const uint64_t H__SETJMP   = cexpr_fnv("_setjmp");
     const uint64_t H_SIGSETJMP = cexpr_fnv("__sigsetjmp");
-    uint32_t my_asm = 0u, my_sj = 0u;
+    uint32_t my_asm = 0u, my_sj = 0u, my_opaque = 0u;
+    // The warp integer backend owns small scalar functions. For the rest
+    // keep slot ranking and alias checks, never replay serial peepholes.
+    uint32_t my_unsafe = 0u;
     uint32_t nsyms = env.num_syms;
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
+        if (o2_status && (op == IR_CLABEL || op > IR_RAW_BYTES ||
+            (ir_edge(op) && ops[i].imm >= n) ||
+            (op == IR_MOV_RR64 && ops[i].r2 == RBP))) my_unsafe = 1u;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
-        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
+        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) {
+            my_asm = 1u;
+            if (op != IR_INLINE_ASM || !(ops[i].aux & O2_STRAIGHT_ASM) || (ops[i].aux & O2_CALLEE_REGS)) my_opaque = 1u;
+        }
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
             if (sid < nsyms) {
                 uint64_t nh = env.syms[sid].name_hash;
-                if (nh == H_SETJMP || nh == H__SETJMP || nh == H_SIGSETJMP) my_sj = 1u;
+                if (nh == H_SETJMP || nh == H__SETJMP || nh == H_SIGSETJMP ||
+                    (o2_status && nh == cexpr_fnv("sigsetjmp"))) my_sj = 1u;
             }
         }
     }
     bool has_asm    = (__any_sync(0xFFFFFFFFu, my_asm) != 0);
+    bool opaque_asm = __any_sync(0xffffffffu, my_opaque) != 0;
     bool has_setjmp = (__any_sync(0xFFFFFFFFu, my_sj) != 0);
     __syncwarp();
 
     // Step 0b (32-lane coalesced): mark branch targets (bit 0) & loop-bucket bitmask in SMEM!
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
+        if (ir_edge(op)) {
             uint32_t tgt = (uint32_t)ops[i].imm;
             if (tgt < n) ops[tgt].flags |= 1u;
-            if (!has_asm && !has_setjmp && tgt < i && i - tgt <= 2048u) {
+            if ((!has_asm || (o2_status && !opaque_asm)) && !has_setjmp && tgt < i && i - tgt <= 2048u) {
                 uint32_t b0 = tgt >> 6;
                 uint32_t b1 = i >> 6;
                 if (b1 >= 2048u) b1 = 2047u;
@@ -422,7 +356,8 @@ __device__ inline void opt_regalloc_warp(
         }
     }
     __syncwarp();
-    if (has_asm) return;
+    if (o2_status && __any_sync(0xffffffffu, my_unsafe)) return;
+    if (has_asm && (!o2_status || opaque_asm)) return;
 
     // Partition [0, n) into L1-friendly tiled chunks (256 ops/lane per tile = 128 KB/tile!) for Step 1 & Step 3
     auto is_tgt_c = [&](uint32_t idx) -> bool { return (ops[idx].flags & 1u) != 0; };
@@ -431,7 +366,7 @@ __device__ inline void opt_regalloc_warp(
     // Step 1 (32-lane L1-tiled chunk-parallel): Peephole Push/Pop & Assignment Fusion + Compare-Branch Fusion!
     uint32_t tile_stride = (n < 256u) ? n : (32u * 256u);
     uint32_t lane_chunk  = (n < 256u) ? n : 256u;
-    for (uint32_t tbase = 0; tbase < n; tbase += tile_stride) {
+    if (!o2_status) for (uint32_t tbase = 0; tbase < n; tbase += tile_stride) {
         uint32_t c_s = (n < 256u) ? (lane == 0u ? 0u : n) : (tbase + lane * lane_chunk);
         uint32_t c_e = (c_s + lane_chunk < n) ? (c_s + lane_chunk) : n;
         for (uint32_t i = c_s; i < c_e; i++) {
@@ -749,6 +684,48 @@ __device__ inline void opt_regalloc_warp(
         nprom++;
     }
 
+    if (o2_status && nprom) {
+        // The hash table is a ranking heuristic, not an alias proof. Check
+        // every access, even those lost to a full table or an overlapping slot.
+        uint32_t invalid = 0, touched = 0;
+        for (uint32_t i=lane; i<n; i+=32u) {
+            IrOp o = ops[i];
+            uint8_t k = o.op;
+            if (k == IR_NOP) continue;
+            if (k == IR_INLINE_ASM) { touched |= o.aux; continue; }
+            if (o.r1 < 16 && k != IR_SETCC && k != IR_JCC) touched |= 1u<<o.r1;
+            if (o.r2 < 16 && !(k >= IR_SHL_I64 && k <= IR_SAR_I64)) touched |= 1u<<o.r2;
+            bool load = (k >= IR_MOV_RM64 && k <= IR_MOVZX_RM16) || k == IR_MOVSD_XM || k == IR_MOVSS_XM;
+            bool store = (k >= IR_MOV_MR64 && k <= IR_MOV_MR8) || k == IR_MOVSD_MX || k == IR_MOVSS_MX;
+            if (!((load || k == IR_LEA) && o.r2 == RBP) && !(store && o.r1 == RBP)) continue;
+            int64_t d = (int32_t)o.imm;
+            uint32_t span = k == IR_LEA ? o.aux :
+                k == IR_MOV_RM64 || k == IR_MOV_MR64 || k == IR_MOVSD_XM || k == IR_MOVSD_MX ? 8 :
+                k == IR_MOV_MR8 || k == IR_MOVZX_RM8 || k == IR_MOVSX_RM8 ? 1 :
+                k == IR_MOV_MR16 || k == IR_MOVZX_RM16 || k == IR_MOVSX_RM16 ? 2 : 4;
+            if (!span) { invalid = 31; continue; }
+            for (int r=0; r<nprom; ++r) {
+                int64_t slot = prom_disp[r];
+                uint32_t width = prom_kind[r] == 1 ? 8 : 4;
+                if (slot >= d+span || d >= slot+width) continue;
+                if (d != slot || span != width || (o.flags & 0x30) ||
+                    !(ir_is_load_local(k) || ir_is_store_local(k))) invalid |= 1u<<r;
+            }
+        }
+        for (int step=16; step; step>>=1) {
+            invalid |= __shfl_xor_sync(0xffffffffu, invalid, step);
+            touched |= __shfl_xor_sync(0xffffffffu, touched, step);
+        }
+        int kept = 0;
+        for (int r=0; r<nprom; ++r) {
+            if (invalid & (1u<<r)) continue;
+            if (touched & (1u<<CALLEE_REGS[kept])) break; // save mask is a dense prefix
+            prom_disp[kept] = prom_disp[r];
+            prom_kind[kept++] = prom_kind[r];
+        }
+        nprom = kept;
+    }
+
     if (nprom == 0) {
         if (d_opt_tr && lane == 0) {
             uint64_t t_end = clock64();
@@ -823,7 +800,7 @@ __device__ inline void opt_regalloc_warp(
         return (o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32 || o.op == IR_MOVSXD_RR) &&
                o.r1 == RAX && is_prom_reg(o.r2);
     };
-    for (uint32_t tbase = 0; tbase < n; tbase += tile_stride) {
+    if (!o2_status) for (uint32_t tbase = 0; tbase < n; tbase += tile_stride) {
         uint32_t c_s = (n < 256u) ? (lane == 0u ? 0u : n) : (tbase + lane * lane_chunk);
         uint32_t c_e = (c_s + lane_chunk < n) ? (c_s + lane_chunk) : n;
         for (uint32_t i = c_s; i < c_e; i++) {
@@ -925,7 +902,8 @@ __global__ void k_arch_d_opt_regalloc(
     uint32_t* __restrict__ d_next_job,
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
-    OptTraceRec* __restrict__ d_opt_tr = nullptr)
+    OptTraceRec* __restrict__ d_opt_tr = nullptr,
+    const uint32_t* o2_status = nullptr)
 {
     __shared__ OptWarpSmem s_warps[4];
     uint32_t warp_id = threadIdx.x >> 5;
@@ -937,7 +915,7 @@ __global__ void k_arch_d_opt_regalloc(
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
         if (slot >= num_jobs) break;
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr);
+        opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr, o2_status);
     }
 }
 
@@ -953,6 +931,20 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_CLABEL: break;
             case IR_RAW_BYTES:
                 for (uint8_t k = 0; k < o.r1; k++) a.emit8((uint8_t)(o.imm >> (k * 8)));
+                break;
+            case IR_SIMD_RR: case IR_SIMD_MEM:
+            case IR_XMEM:
+            case IR_ADC_RR64: case IR_ADC_RR32:
+            case IR_ADC_RI64: case IR_ADC_RI32:
+            case IR_MOVDQU_XM: case IR_MOVDQU_MX: case IR_PSUBUSW: case IR_PSHUFLW: case IR_PSHUFD:
+            case IR_PSADBW: case IR_PMADDWD: case IR_PUNPCKLBW: case IR_PUNPCKHBW:
+            case IR_PADDW: case IR_PADDD: case IR_PADDQ:
+            case IR_TEST_RI32: case IR_TEST_RI64:
+            case IR_SHL_I32: case IR_SHR_I32: case IR_SAR_I32:
+            case IR_ROL_I64:
+            case IR_TZCNT32: case IR_TZCNT64: case IR_LZCNT32: case IR_LZCNT64:
+            case IR_CMOV64: case IR_CMOV32:
+                a.emit_extended_ir<IrOpcode>(o);
                 break;
             case IR_UD2: a.ud2(); break;
             case IR_RET: a.ret(); break;
@@ -1062,7 +1054,14 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_SETCC:    a.setcc(o.r1, o.r2); break;
             case IR_JMP:      a.jmp_rel32(0); break;
             case IR_JCC:      a.jcc_rel32(o.r1, 0); break;
-            case IR_CALL_SYM: a.call_sym((uint32_t)o.imm); break;
+            case IR_DISPATCH:
+                for (unsigned b=0;b<TABLE_PREFIX;++b) a.emit8(table_prefix_byte(b));
+                break;
+            case IR_CASE:
+                if (!o.aux) for (unsigned b=0; b<TABLE_PREFIX; ++b) a.emit8(table_prefix_byte(b));
+                a.emit32(0);
+                break;
+            case IR_CALL_SYM: a.call_sym((uint32_t)o.imm, o.r1!=0); break;
             case IR_CALL_R64: a.call_r64(o.r1); break;
             case IR_REP_MOVSB: a.rep_movsb(); break;
             case IR_REP_STOSB: a.rep_stosb(); break;
@@ -1116,7 +1115,7 @@ __device__ inline void lower_x86_warp(
     uint32_t code_arena_cap,
     RelocRec* __restrict__ d_reloc_arena,
     uint32_t* __restrict__ d_reloc_bump,
-    uint32_t reloc_arena_cap)
+    uint32_t reloc_arena_cap, bool o2)
 {
     FuncJob& fj = d_jobs[jid];
     if (fj.func_flags & 512u) return; // FJ_ICF_DUP: receives code/reloc from canonical in k_icf_scatter_code!
@@ -1141,7 +1140,10 @@ __device__ inline void lower_x86_warp(
 
     // Pass 1A: Zero-write exact sizing per chunk
     X64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
-    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op(ops[i], fm, sizer);
+    for (uint32_t i=c_s; i<c_e; ++i) {
+        if (o2) ir_pos[i]=sizer.pos;
+        emit_one_ir_op(ops[i], fm, sizer);
+    }
     uint32_t my_cb = sizer.pos;
     uint32_t my_rc = sizer.num_relocs;
 
@@ -1156,7 +1158,38 @@ __device__ inline void lower_x86_warp(
     uint32_t my_rel_off  = inc_rc - my_rc;
     uint32_t tot_code    = __shfl_sync(0xFFFFFFFFu, inc_cb, 31);
     uint32_t tot_rel     = __shfl_sync(0xFFFFFFFFu, inc_rc, 31);
-
+    // Relax branches against the wide layout. Shrinking other instructions
+    // between the two endpoints can only shorten the displacement. Keep the
+    // selection in the high bit of the offset until final emission.
+    constexpr uint32_t short_form = 1u << 31;
+    if (o2) {
+        for (uint32_t i=c_s; i<c_e; ++i) ir_pos[i]+=my_code_off;
+        __syncwarp();
+        for (uint32_t base=0; base<n; base+=32) {
+            uint32_t i=base+lane;
+            bool use_short=false;
+            if (i<n && (ops[i].op==IR_JMP || ops[i].op==IR_JCC)) {
+                uint32_t t=(uint32_t)ops[i].imm;
+                uint32_t target=t<n ? ir_pos[t]&~short_form : tot_code;
+                uint32_t len=t>i ? (ops[i].op==IR_JMP ? 5u : 6u) : 2u;
+                int32_t delta=(int32_t)(target-ir_pos[i]-len);
+                use_short=delta>=-128 && delta<=127;
+            }
+            __syncwarp();
+            if (use_short) ir_pos[i]|=short_form;
+            __syncwarp();
+        }
+        uint32_t saved=0;
+        for (uint32_t i=c_s; i<c_e; ++i)
+            if (ir_pos[i]&short_form) saved+=ops[i].op==IR_JMP ? 3u : 4u;
+        uint32_t prefix=saved;
+        for (int step=1; step<32; step*=2) {
+            uint32_t preceding=__shfl_up_sync(0xffffffffu,prefix,step);
+            if (lane>=(uint32_t)step) prefix+=preceding;
+        }
+        my_code_off-=prefix-saved;
+        tot_code-=__shfl_sync(0xffffffffu,prefix,31);
+    }
     uint32_t code_off = 0u, rel_off = 0u;
     if (lane == 0u) {
         code_off = atomicAdd(d_code_bump, (tot_code + 15u) & ~15u);
@@ -1172,8 +1205,12 @@ __device__ inline void lower_x86_warp(
     // Pass 1B: Parallel emit into exact disjoint slices!
     X64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
     for (uint32_t i = c_s; i < c_e; i++) {
-        ir_pos[i] = a.pos;
-        emit_one_ir_op(ops[i], fm, a);
+        bool small=o2 && (ir_pos[i]&short_form);
+        ir_pos[i]=a.pos;
+        if (small) {
+            a.emit8(ops[i].op==IR_JMP ? 0xeb : 0x70+ops[i].r1);
+            a.emit8(0);
+        } else emit_one_ir_op(ops[i],fm,a);
     }
     __syncwarp();
 
@@ -1181,11 +1218,19 @@ __device__ inline void lower_x86_warp(
     X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
+        if (op == IR_DISPATCH) {
+            pa.patch32(ir_pos[i]+3,ir_pos[ops[i].imm]+TABLE_PREFIX-ir_pos[i]-7);
+        } else if (op == IR_CASE) {
+            uint32_t base=ir_pos[i-ops[i].aux]+TABLE_PREFIX;
+            pa.patch32(base+4*ops[i].aux,ir_pos[ops[i].imm]-base);
+        } else if (op == IR_JMP || op == IR_JCC) {
             uint32_t tgt_ir = (uint32_t)ops[i].imm;
             uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
-            pa.patch_branch(disp_at, tgt_byte);
+            uint32_t pos=ir_pos[i];
+            uint8_t* bytes=d_code_arena+code_off;
+            if (o2 && (bytes[pos]==0xeb || (bytes[pos]&0xf0)==0x70))
+                bytes[pos+1]=(uint8_t)(tgt_byte-pos-2);
+            else pa.patch_branch(pos+(op==IR_JMP ? 1u : 2u),tgt_byte);
         }
     }
     __syncwarp();
@@ -1212,7 +1257,7 @@ __global__ void k_arch_d_lower_x86(
     uint32_t code_arena_cap,
     RelocRec* __restrict__ d_reloc_arena,
     uint32_t* __restrict__ d_reloc_bump,
-    uint32_t reloc_arena_cap)
+    uint32_t reloc_arena_cap, bool o2)
 {
     uint32_t lane = threadIdx.x & 31u;
     while (true) {
@@ -1223,6 +1268,6 @@ __global__ void k_arch_d_lower_x86(
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
         lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
                        d_code_arena, d_code_bump, code_arena_cap,
-                       d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+                       d_reloc_arena, d_reloc_bump, reloc_arena_cap, o2);
     }
 }

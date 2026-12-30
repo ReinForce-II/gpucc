@@ -3,6 +3,18 @@
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
 
+static void lex_and_index(
+    TuDesc* d_tus, uint32_t num_tus,
+    TokenStreamSoA& ts, CompileProfile& prof, bool tr)
+{
+    prof.total_pp_bytes = ts.src_size;
+    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
+    if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
+    run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
+    prof.total_tokens = ts.total_tokens;
+    if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
+}
+
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
@@ -13,13 +25,27 @@ void gpu_run_frontend(
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
-    prof.total_pp_bytes = ts.src_size;
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
-    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
-    if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
-    run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
-    prof.total_tokens = ts.total_tokens;
-    if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
+    lex_and_index(d_tus, num_tus, ts, prof, tr);
+}
+
+void gpu_run_preprocessed(
+    const char* host_src, uint32_t size,
+    TuDesc* d_tus, uint32_t num_tus,
+    TokenStreamSoA& ts, CompileProfile& prof)
+{
+    // Each TU ends in exactly one NUL (TK_EOF), including the last.
+    // Keep the normal PP buffer's device headroom outside the lexed range.
+    if ((size_t)size + 64u > ts.src_cap) {
+        if (ts.d_src) CUDA_CHECK(cudaFree(ts.d_src));
+        ts.src_cap = std::min<size_t>(UINT32_MAX, (size_t)size + (size >> 3) + 65536u);
+        CUDA_CHECK(cudaMalloc(&ts.d_src, ts.src_cap));
+    }
+    ts.src_size = size;
+    // The lexer uses the same stream and synchronizes before returning.
+    CUDA_CHECK(cudaMemcpyAsync(ts.d_src, host_src, size, cudaMemcpyHostToDevice));
+    prof.gpu_preprocess_ms = 0.0;
+    lex_and_index(d_tus, num_tus, ts, prof, getenv("GPUCC_TRACE") != nullptr);
 }
 
 void gpu_run_frontend_pchs(
@@ -28,11 +54,10 @@ void gpu_run_frontend_pchs(
     TokenStreamSoA& pch_ts,
     double& out_ms)
 {
-    double m_pp = 0, m_dfa = 0, m_tok = 0, m_idx = 0;
-    run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
-    run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok);
-    run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
-    out_ms = m_pp + m_dfa + m_tok + m_idx;
+    CompileProfile prof{};
+    run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, prof.gpu_preprocess_ms, true, nullptr);
+    lex_and_index(d_pch_tus, num_pchs, pch_ts, prof, false);
+    out_ms = prof.gpu_preprocess_ms + prof.gpu_lex_dfa_ms + prof.gpu_lex_tok_ms + prof.gpu_struct_idx_ms;
 }
 
 void gpu_pp_refresh_pch_states(

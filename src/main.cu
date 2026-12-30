@@ -111,9 +111,12 @@ static void print_usage(FILE* fp) {
         "  -D<name[=val]>         Define preprocessor macro\n"
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
+        "  -O2                    Optimize generated code for speed (Arch D only)\n"
+        "  -O0, -O1               Restore default optimizations\n"
         "  --profile              Print per-stage GPU pipeline timings\n"
         "  -h, --help             Show this help message\n"
         "\n"
+        "  --kbuild               Use Linux x86-64 Kbuild ABI flags (Arch D only)\n"
         "Advanced & daemon options:\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
         "  --batch-size <N>       Max translation units per GPU wave (default: 96)\n"
@@ -130,6 +133,7 @@ static bool has_suffix(const std::string& s, const char* suf) {
 }
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
+    uint32_t kernel_flags = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
@@ -152,10 +156,32 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
-        else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
+        else if (a == "--kbuild") opt.compile_flags |= CF_KBUILD;
+        else if (a == "--kbuild-pp" && !(opt.compile_flags & CF_KBUILD)) {
+            fprintf(stderr, "gpucc: --kbuild-pp requires --kbuild\n");
+            return false;
+        }
+        else if (a == "-fcf-protection=branch" || a == "-fcf-protection=full") kernel_flags |= CF_IBT;
+        else if (a == "-fcf-protection=none" || a == "-fcf-protection=return") kernel_flags &= ~CF_IBT;
+        else if (a == "-mfunction-return=thunk-extern") kernel_flags |= CF_RETHUNK;
+        else if (a == "-mfunction-return=keep") kernel_flags &= ~CF_RETHUNK;
+        else if (a == "-mindirect-branch=thunk-extern") kernel_flags |= CF_RETPOLINE;
+        else if (a == "-mindirect-branch=keep") kernel_flags &= ~CF_RETPOLINE;
+        else if (a == "-mindirect-branch-cs-prefix") kernel_flags |= CF_CS_PREFIX;
+        else if (a == "-fpatchable-function-entry=16,16") kernel_flags |= CF_PAD16;
+        else if (a == "-fpatchable-function-entry=0") kernel_flags &= ~CF_PAD16;
+        else if (a == "-fstack-protector-strong" || a == "-fstack-protector-all") kernel_flags |= CF_STACK_GUARD;
+        else if (a == "-fno-stack-protector") kernel_flags &= ~CF_STACK_GUARD;
+        else if (a == "-ftrivial-auto-var-init=zero") kernel_flags |= CF_INIT_ZERO;
+        else if (a == "-ftrivial-auto-var-init=uninitialized") kernel_flags &= ~CF_INIT_ZERO;
+        else if (a == "-fPIC" || a == "-fpic" || a == "-fPIE" || a == "-fpie") kernel_flags |= CF_KBUILD_PIC;
+        else if (a == "-fno-PIC" || a == "-fno-pic") kernel_flags &= ~CF_KBUILD_PIC;
+        else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; kernel_flags &= ~CF_KBUILD_PIC; }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
+        else if (a == "-O2") { opt.compile_flags |= CF_OPT_O2; }
+        else if (a == "-O0" || a == "-O1") { opt.compile_flags &= ~CF_OPT_O2; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
@@ -177,6 +203,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else {
             opt.inputs.push_back(a);
         }
+    }
+    if (opt.compile_flags & CF_KBUILD) {
+        if (opt.arch != ARCH_D_IR_PIPELINE || !opt.compile_only) {
+            fprintf(stderr, "gpucc: --kbuild requires --arch=D -c\n");
+            return false;
+        }
+        opt.compile_flags |= kernel_flags | CF_KERNEL_MODEL;
+    }
+    if ((opt.compile_flags & CF_OPT_O2) && opt.arch != ARCH_D_IR_PIPELINE) {
+        fprintf(stderr, "gpucc: -O2 requires --arch=D\n");
+        return false;
     }
     return !opt.inputs.empty();
 }
@@ -915,11 +952,11 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                            tot.gpu_func_parse_ir_ms + tot.gpu_ir_opt_regalloc_ms +
                            tot.gpu_x86_lower_ms + tot.gpu_elf_build_ms;
         uint32_t npchs = active_pch ? active_pch->num_pchs : 0u;
-        printf("[gpucc profile] Arch=%s TUs=%u Waves=%u Funcs=%u Tokens=%u PP=%.2fMB Code=%.1fKB%s%s\n",
+        printf("[gpucc profile] Arch=%s TUs=%u Waves=%u Funcs=%u Tokens=%u PP=%.2fMB Code=%.1fKB%s%s%s\n",
                arch_name, tot.total_tus, num_waves, tot.total_funcs, tot.total_tokens,
                tot.total_pp_bytes / 1048576.0, tot.total_code_bytes / 1024.0,
                npchs ? " [Multi-PCH]" : "",
-               daemon ? " [Daemon]" : "");
+               daemon ? " [Daemon]" : "", (opt.compile_flags & CF_OPT_O2) ? " [O2]" : "");
         if (opt.arch == ARCH_D_IR_PIPELINE) {
             if (npchs > 0) {
                 printf("  HostVFS+H2D=%.2fms | PCH(%u)=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
@@ -1133,6 +1170,8 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
 
+#include "kbuild_queue.hpp"
+
 static int run_daemon_server(const std::string& sock_path) {
     signal(SIGPIPE, SIG_IGN);
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
@@ -1141,7 +1180,7 @@ static int run_daemon_server(const std::string& sock_path) {
     daemon.init_once();
 
     ::unlink(sock_path.c_str());
-    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    int srv = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (srv < 0) { perror("gpucc --daemon socket"); return 1; }
     struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -1172,43 +1211,31 @@ static int run_daemon_server(const std::string& sock_path) {
         "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
     };
 
+    FILE* stats = nullptr;
+    if (const char* path = getenv("GPUCC_KBUILD_STATS")) {
+        stats = fopen(path, "ae");
+        if (!stats) { perror("GPUCC_KBUILD_STATS"); return 1; }
+    }
+    Inbox incoming;
+    GasReplies replies;
+    unsigned input_slot = 0;
+    std::thread reader([&] { incoming.receive(srv); });
     while (true) {
-        int cfd = ::accept(srv, nullptr, nullptr);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
+        Wave jobs = incoming.take(std::min<size_t>(daemon.h_pinned_cap, 96u << 20));
+        if (jobs.empty()) break;
+        Request& first = *jobs.front();
+        if (first.cmd != DCMD_KBUILD) replies.drain();
+        if (first.cmd == DCMD_STOP) {
+            ::unlink(sock_path.c_str());
+            first.reply(0, {}, {});
             break;
         }
-        uint32_t magic = 0, cmd = 0;
-        if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
-            ::close(cfd);
+        for (const char* k : ENV_KEYS) ::unsetenv(k);
+        for (const auto& kv : first.env) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        if (::chdir(first.cwd.c_str()) != 0) {
+            for (auto& j : jobs) j->reply(1, {}, "gpucc: cannot enter " + j->cwd + "\n");
             continue;
         }
-        if (cmd == DCMD_STOP) {
-            std::vector<uint8_t> resp;
-            write_u32(resp, 0);
-            write_str(resp, "");
-            write_str(resp, "");
-            write_all_fd(cfd, resp.data(), resp.size());
-            ::close(cfd);
-            break;
-        }
-        if (cmd != DCMD_COMPILE) { ::close(cfd); continue; }
-
-        std::string cwd;
-        uint32_t nenv = 0, rargc = 0;
-        if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
-        std::vector<std::pair<std::string, std::string>> envs(nenv);
-        bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
-        if (ok) ok = read_u32_fd(cfd, rargc);
-        std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
-        if (!ok) { ::close(cfd); continue; }
-
-        // Apply client env & cwd
-        for (const char* k : ENV_KEYS) ::unsetenv(k);
-        for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
 
         // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
         if (::ftruncate(mf_out, 0) != 0) {}
@@ -1219,13 +1246,24 @@ static int run_daemon_server(const std::string& sock_path) {
         ::dup2(mf_out, STDOUT_FILENO);
         if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
 
-        std::vector<char*> cargv(rargc);
-        for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
+        std::vector<char*> cargv;
+        for (auto& arg : first.args) cargv.push_back(arg.data());
         CliOpts opt;
+        CompiledObjResult result;
         int rc = 1;
-        if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
+        if (!parse_cli_opts(int(cargv.size()), cargv.data(), opt)) {
             print_usage(opt.show_help ? stdout : stderr);
             rc = opt.show_help ? 0 : 1;
+        } else if (first.cmd == DCMD_KBUILD) {
+            if (!(opt.compile_flags & CF_KBUILD) || opt.inputs.size() != 1 ||
+                opt.inputs.front() != first.args.back() || !opt.inc_dirs.empty() ||
+                !opt.force_includes.empty() || !opt.defines.empty()) {
+                fprintf(stderr, "gpucc: expected one preprocessed Kbuild input\n");
+            } else {
+                run_kbuild(jobs, opt, daemon, result, input_slot, stats);
+                if (!jobs.empty() && !result.serialize_gas)
+                    fprintf(stderr, "gpucc: backend did not return full assembly\n");
+            }
         } else {
             rc = run_compile_and_link(opt, &daemon);
         }
@@ -1247,17 +1285,17 @@ static int run_daemon_server(const std::string& sock_path) {
         std::string out_s = read_memfd(mf_out);
         std::string err_s = read_memfd(mf_err);
 
-        std::vector<uint8_t> resp;
-        resp.reserve(16 + out_s.size() + err_s.size());
-        write_u32(resp, (uint32_t)(int32_t)rc);
-        write_str(resp, out_s);
-        write_str(resp, err_s);
-        write_all_fd(cfd, resp.data(), resp.size());
-        ::close(cfd);
+        if (result.serialize_gas) {
+            replies.start(std::move(jobs), std::move(result.serialize_gas), out_s + err_s);
+            input_slot ^= 1;
+        } else {
+            for (const auto& j : jobs) j->reply(rc, out_s, err_s);
+        }
     }
-
+    reader.join();
+    replies.drain();
+    if (stats) fclose(stats);
     ::close(srv);
-    ::unlink(sock_path.c_str());
     _exit(0);
 }
 
